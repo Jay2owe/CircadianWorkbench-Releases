@@ -30,6 +30,12 @@ continuing. The current installer is unsigned.
 Download `SHA256SUMS` from the same release and compare the checksum before
 running the installer.
 
+## Reproducibility
+
+[reproducibility/](reproducibility/) compares Workbench's results with BioDare2,
+known synthetic answers and other established libraries, with the data, figures
+and a script that reruns every comparison.
+
 ## Support
 
 Include the application version, Windows version, and the exact error message
