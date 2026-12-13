@@ -1,6 +1,6 @@
-# Circadian Workbench 0.19.1: reproducibility
+# Circadian Workbench 0.19.2: reproducibility
 
-This folder checks Circadian Workbench [0.19.1](https://github.com/Jay2owe/CircadianWorkbench-Releases/releases/tag/v0.19.1) ([PyPI](https://pypi.org/project/circadian-workbench/0.19.1/)) against BioDare2, known synthetic answers and other established libraries. Each figure plots the reference's value against Workbench's, one dot per value, with the identity line and a least-squares line.
+This folder checks Circadian Workbench [0.19.2](https://github.com/Jay2owe/CircadianWorkbench-Releases/releases/tag/v0.19.2) ([PyPI](https://pypi.org/project/circadian-workbench/0.19.2/)) against BioDare2, known synthetic answers and other established libraries. Each figure plots the reference's value against Workbench's, one dot per value, with the identity line and a least-squares line.
 
 - **Identical** means equal to BioDare2's exported value after BioDare2's own rounding, or within the stated tolerance for the other libraries.
 - **Preset** means Workbench's BioDare2-compatible settings.
@@ -20,7 +20,7 @@ This folder checks Circadian Workbench [0.19.1](https://github.com/Jay2owe/Circa
 | MESA, Burg (`mesa_burg`) | memspectrum 1.3.0; statsmodels 0.14.2 `burg` | the 33 evenly sampled traces | Spectrum within 1e-9 at 7953/7953 periods against both (largest 2.2e-16 and 1.2e-10); peak period equal 33/33 against both; residual variance equal to memspectrum's on 33/33 (statsmodels scales its variance differently, so only its spectrum is compared) ([csv](results/library_mesa_burg.csv)) | [png](figures/libraries.png) |
 | Cosinor | CosinorPy 3.1 | 41 traces | Mesor, amplitude, acrophase, r², F and p within 1e-9 on 41/41 (largest 3.2e-13) ([csv](results/library_cosinor.csv)) | [png](figures/libraries.png) |
 | Enright chi-square periodogram | zeitgebr 0.3.8 `chi_sq_periodogram` (R) | 33 even traces | Qp within 1e-10 at 7755/7953 periods when both fold the same samples (largest 7.6e-16); at the other 198 the two round the fold length differently by half a bin. On the full series as published, 642/7953, because Workbench folds whole cycles only and zeitgebr folds the whole series. Best period 17/33 (full) and 27/33 (same samples) ([csv](results/library_chi_square.csv)) | [png](figures/libraries.png) |
-| JTK_CYCLE | MetaCycle 1.2.1 `meta2d(cycMethod = "JTK")` (R) | 33 traces sampled every 2 h over 48 h | Rhythmic call (p < 0.05) agrees on 33/33. Period equal on 16/33, and phase on 5/16 of those. Period and phase differ because MetaCycle builds its templates with pi = 3.1416: with 3.1416, Workbench's statistic reproduces MetaCycle's period on 30/33, and the other 3 are noise ties at p = 1. p-values differ because Workbench uses a normal approximation with Bonferroni correction, not MetaCycle's exact null. At its default phase step, Workbench's phase is more than a quarter period from the true peak on 0/30 rhythmic traces ([csv](results/library_jtk.csv)) | [png](figures/libraries.png) |
+| JTK_CYCLE | MetaCycle 1.2.1 `meta2d(cycMethod = "JTK")` (R) | 33 traces sampled every 2 h over 48 h | With `jtk_rule="metacycle"` (new in 0.19.2): period 33/33, phase 33/33, amplitude 33/33 and p-value 32/33 identical to meta2d's export (15 significant digits; the other p-value differs in the 15th digit, relative 4.1e-15). The default rule agrees on the rhythmic call (p < 0.05) on 33/33; its period (16/33 equal) and phase differ because MetaCycle builds its templates with pi = 3.1416 (with 3.1416, Workbench's statistic reproduces MetaCycle's period on 30/33, and the other 3 are noise ties at p = 1), its p-values differ because it uses a normal approximation with Bonferroni correction, not MetaCycle's exact null, and at its default phase step its phase is more than a quarter period from the true peak on 0/30 rhythmic traces ([csv](results/library_jtk.csv)) | [png](figures/libraries.png) |
 
 Rerun with Python 3.12. The two R rows need R (checked with R 4.6.1, zeitgebr 0.3.8 (0.3.6 gives identical results), behavr 0.3.3, data.table 1.18.6.1, MetaCycle 1.2.1): `Rscript` on PATH or in `RSCRIPT`, and `install.packages(c("zeitgebr", "MetaCycle"))`. Without R they keep their stored results.
 
@@ -31,4 +31,4 @@ python run_all.py                  # about 1.5 min on 8 cores (refits the 236 sy
 
 `run_all.py` rewrites `results/` and `figures/` and prints one PASS/DIFF line per comparison against the numbers above. With the real recordings, `--real-traces PATH` (or `CW_REAL_TRACES`) refits those rows too.
 
-Size: 13.2 MB (data 4.9 MB, results 1.9 MB, figures 6.2 MB).
+Size: 13.2 MB (data 4.9 MB, results 1.9 MB, figures 6.3 MB).

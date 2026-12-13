@@ -472,7 +472,7 @@ LIB_JTK_PHASE_STEP_HOURS = 1.0  # jtk_phase_step_hours: MetaCycle's half-interva
 LIB_JTK_INTERVAL_HOURS = 2.0    # JTK input: the samples every 2 h ...
 LIB_JTK_SPAN_HOURS = 48.0       # ... over 0-46 h of each complete even trace (24 points, the omics design JTK is for)
 
-# Measured with Circadian Workbench 0.19.1 (2026-12-13); report() compares against these.
+# Measured with Circadian Workbench 0.19.2 (2026-12-13); report() compares against these.
 LIB_EXPECTED = {
     "lomb_power": "9881/9881",
     "lomb_best": "41/41",
@@ -482,6 +482,7 @@ LIB_EXPECTED = {
     "chi_whole": "7755/7953",
     "chi_full": "642/7953",
     "chi_best": "17/33, 27/33",
+    "jtk_metacycle": "33/33, 33/33, 33/33, 32/33",
     "jtk_period": "16/33",
     "jtk_phase": "5/16",
     "jtk_call": "33/33",
@@ -815,12 +816,21 @@ def _lib_metacycle_template_fit(values, interval, pihat):
     return best_period, best_phase
 
 
+def _lib_same15(ours, ref):
+    """Equal after meta2d's own export rounding (R as.character: 15 significant digits)."""
+    ours, ref = float("nan") if ours is None else float(ours), float(ref)
+    if math.isnan(ours) or math.isnan(ref):
+        return math.isnan(ours) and math.isnan(ref)
+    return f"{ours:.15g}" == f"{ref:.15g}"
+
+
 def _lib_jtk(traces, truth, reference, versions):
     from circadian_workbench import rhythm_detection
 
     settings = {"jtk_periods": LIB_JTK_PERIODS, "jtk_phase_step_hours": LIB_JTK_PHASE_STEP_HOURS}
     rows = []
     period_equal = phase_within = default_off = rhythmic = call_same = pihat_same = 0
+    mc_same = {"period": 0, "phase": 0, "amplitude": 0, "p": 0}
     ref = reference.set_index("trace")
     for name, trace in traces.items():
         sparse = _lib_jtk_input(trace)
@@ -829,6 +839,13 @@ def _lib_jtk(traces, truth, reference, versions):
         hours, values = sparse
         result = rhythm_detection.jtk_cycle(values, hours, settings)
         r = ref.loc[name]
+        # jtk_rule="metacycle": MetaCycle 1.2.1's meta2d JTK, every 2 h multiple from 20 to 28 h.
+        mc = rhythm_detection.jtk_cycle(values, hours, {"jtk_rule": "metacycle", "jtk_periods": LIB_JTK_PERIODS})
+        mc_row = {"period": (mc["period_hours"], r["period_hours"]), "phase": (mc["phase_hours"], r["phase_hours"]),
+                  "amplitude": (mc["amplitude"], r["amplitude"]), "p": (mc["p_value"], r["p_value"])}
+        mc_flags = {k: _lib_same15(*v) for k, v in mc_row.items()}
+        for k, ok in mc_flags.items():
+            mc_same[k] += int(ok)
         period = float(result["period_hours"])
         period_same = period == float(r["period_hours"])
         phase_diff = _lib_circular(float(result["phase_hours"]), float(r["phase_hours"]), period)
@@ -857,7 +874,9 @@ def _lib_jtk(traces, truth, reference, versions):
                      "max_s_phase_pihat_3_1416": pihat_phase,
                      "cw_default_step_tau": default["tau"],
                      "cw_default_step_phase_hours": default["phase_hours"],
-                     "cw_default_step_phase_error_vs_true_peak_hours": default_error})
+                     "cw_default_step_phase_error_vs_true_peak_hours": default_error,
+                     **{f"mc_rule_{k}": (float("nan") if v[0] is None else float(v[0])) for k, v in mc_row.items()},
+                     **{f"mc_rule_{k}_same": int(ok) for k, ok in mc_flags.items()}})
     _lib_write("library_jtk.csv", rows)
     n = len(rows)
     label = f"JTK_CYCLE vs {versions.split('; ')[2]} meta2d"
@@ -866,6 +885,10 @@ def _lib_jtk(traces, truth, reference, versions):
     # amplitude) and its phase in 16/16 (columns max_s_*_pihat_3_1416).
     # p-values differ by algorithm (CW: normal approximation to tau-b, Bonferroni
     # over templates; MetaCycle: exact null, Bonferroni over lags) and are not scored.
+    report(f'JTK_CYCLE jtk_rule="metacycle" vs {versions.split("; ")[2]} meta2d, identical to 15 significant digits: '
+           "period, phase, amplitude, p-value", ", ".join(f"{mc_same[k]}/{n}" for k in ("period", "phase", "amplitude", "p")),
+           LIB_EXPECTED["jtk_metacycle"])
+    label = f"JTK_CYCLE default rule vs {versions.split('; ')[2]} meta2d"
     report(f"{label}, period equal", f"{period_equal}/{n}", LIB_EXPECTED["jtk_period"])
     report(f"{label}, phase within {LIB_TOL_JTK_PHASE:g} h where periods agree",
            f"{phase_within}/{period_equal}", LIB_EXPECTED["jtk_phase"])
@@ -1001,11 +1024,13 @@ PANELS = {
         "statsmodels": ("MESA Burg peak period", "statsmodels (h)", "Workbench (h)", False),
         "cosinorpy": ("Cosinor amplitude", "CosinorPy", "Workbench", True),
         "zeitgebr": ("Enright chi-square best period", "zeitgebr (h)", "Workbench (h)", False),
-        "metacycle": ("JTK_CYCLE p-value", "MetaCycle", "Workbench", True),
+        "metacycle_rule": ('JTK_CYCLE p-value, jtk_rule="metacycle"', "MetaCycle", "Workbench", True),
+        "metacycle": ("JTK_CYCLE p-value, default rule", "MetaCycle", "Workbench", True),
+        "note": ("", "", "", False),
     },
 }
 GRID = {"fft_nlls_vs_biodare2": (2, 4), "period_methods_vs_biodare2": (2, 4), "detrend_vs_biodare2": (2, 2),
-        "known_truth": (4, 3), "libraries": (2, 3)}
+        "known_truth": (4, 3), "libraries": (2, 4)}
 
 
 def _rows(panel, x, y, exact=None, **extra):
@@ -1106,7 +1131,13 @@ def figure_tables() -> dict[str, pd.DataFrame]:
         _rows("cosinorpy", cos.cosinorpy_amplitude, cos.cw_amplitude, _rel_ok(cos.cw_amplitude, cos.cosinorpy_amplitude, LIB_TOL_COSINOR)),
         _rows("zeitgebr", chi.zeitgebr_best_period_hours, chi.cw_best_period_hours,
               _rel_ok(chi.cw_best_period_hours, chi.zeitgebr_best_period_hours, 1e-9)),
+        _rows("metacycle_rule", jtk.metacycle_p_value, jtk.mc_rule_p, jtk.mc_rule_p_same.astype(bool)),
         _rows("metacycle", jtk.metacycle_p_value, jtk.cw_p_value, jtk.p_rel_diff <= LIB_TOL_JTK_P),
+        _note('jtk_rule="metacycle" against meta2d,\nidentical to 15 significant digits\n(meta2d\'s export):\n'
+              + "\n".join(f"{name}: {frac(jtk[f'mc_rule_{k}_same'].astype(bool))}" for k, name in
+                          (("period", "period"), ("phase", "phase"), ("amplitude", "amplitude"), ("p", "p-value")))
+              + "\n\nDefault rule: rhythmic call\n(p < 0.05) agrees "
+              + frac((jtk.cw_p_value < 0.05) == (jtk.metacycle_p_value < 0.05))),
     ], ignore_index=True)
     return out
 
@@ -1206,8 +1237,8 @@ SUPTITLES = {
         "with Workbench's own end-point forecast it differs slightly",
     "known_truth": lambda t: "Against known truth: the MESA and Lomb-Scargle defaults beat the BioDare2-compatible "
         "settings;\nthe default detrend end points are closer to truth than BioDare2's own",
-    "libraries": lambda t: "Other libraries: astropy, memspectrum, statsmodels and CosinorPy agree;\n"
-        "zeitgebr and MetaCycle differ where they make other choices",
+    "libraries": lambda t: "Other libraries: astropy, memspectrum, statsmodels, CosinorPy and MetaCycle (with "
+        'jtk_rule="metacycle") agree;\nzeitgebr and Workbench\'s default JTK differ where they make other choices',
 }
 CAPTIONS = {
     "fft_nlls_vs_biodare2": "One dot per fitted component. Identical = equal to BioDare2's export after its rounding.",
@@ -1216,14 +1247,15 @@ CAPTIONS = {
     "detrend_vs_biodare2": f"A fixed seeded sample of {POINTS_PER_TRACE} values per trace, centred on BioDare2's mean\n"
                            "and scaled by its range for that trace. Identical = within 1e-6 of BioDare2's largest value.",
     "known_truth": "One dot per synthetic record (top rows) or per sample in the first and last 12 h (bottom rows).",
-    "libraries": "One dot per synthetic trace. Identical = within the declared relative tolerance (1e-9).",
+    "libraries": "One dot per synthetic trace. Identical = within the declared relative tolerance (1e-9);\n"
+                 'for jtk_rule="metacycle", equal to 15 significant digits, as meta2d exports.',
 }
 
 
 def draw(slug: str, t: pd.DataFrame):
     plt = _style()
     rows, cols = GRID[slug]
-    fig, axes = plt.subplots(rows, cols, figsize=(5.4 * cols, (5.5 if slug == "detrend_vs_biodare2" else 6.1) * rows + 1.0))
+    fig, axes = plt.subplots(rows, cols, figsize=(5.4 * cols, {"detrend_vs_biodare2": 5.5, "libraries": 6.8}.get(slug, 6.1) * rows + 1.0))
     axes = np.atleast_1d(axes).ravel()
     for ax, (key, (title, xl, yl, log)) in zip(axes, PANELS[slug].items()):
         d = t[t.panel == key]
@@ -1238,8 +1270,10 @@ def draw(slug: str, t: pd.DataFrame):
         ax.axis("off")
     if slug == "libraries":
         names = {"astropy": "astropy", "memspectrum": "memspectrum", "statsmodels": "statsmodels",
-                 "cosinorpy": "CosinorPy", "zeitgebr": "zeitgebr", "metacycle": "MetaCycle"}
+                 "cosinorpy": "CosinorPy", "zeitgebr": "zeitgebr", "metacycle_rule": "MetaCycle", "metacycle": "MetaCycle"}
         for ax, key in zip(axes, PANELS[slug]):
+            if key == "note":
+                continue
             ax.set_title(f"{ax.get_title()}\nvs {names[key]} {LIB_VERSIONS[key]}")
     title, caption = SUPTITLES[slug](t), CAPTIONS[slug]
     height = fig.get_figheight()
@@ -1251,7 +1285,7 @@ def draw(slug: str, t: pd.DataFrame):
 
 
 LIB_VERSIONS = {"astropy": _lib_version("astropy"), "memspectrum": _lib_version("memspectrum"), "statsmodels": _lib_version("statsmodels"), "cosinorpy": _lib_version("CosinorPy"),
-                "zeitgebr": "0.3.8", "metacycle": "1.2.1"}
+                "zeitgebr": "0.3.8", "metacycle_rule": "1.2.1", "metacycle": "1.2.1"}
 
 
 def figures() -> None:
