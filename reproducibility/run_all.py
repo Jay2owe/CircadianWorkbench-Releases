@@ -8,8 +8,9 @@
 Reads data/, writes one CSV per comparison to results/ and one figure (PNG + SVG) per comparison to figures/,
 and prints one PASS/DIFF line per comparison: PASS means the rerun reproduced the number in README.md.
 Without the real recordings, the real-trace rows in results/ are kept as stored and checked as they are.
-The zeitgebr and MetaCycle rows run reference_libraries.R through Rscript (on PATH or in RSCRIPT); without R they
-keep their stored values.
+The R references (zeitgebr, MetaCycle, CircaCompare, nparACT, rain, WaveletComp) run reference_libraries.R through
+Rscript (on PATH or in RSCRIPT); without R those rows keep their stored values. The eJTK program needs Python 2.7, so
+its outputs are stored in data/ (as BioDare2's are).
 """
 from __future__ import annotations
 
@@ -715,7 +716,7 @@ def _lib_run_r(traces, rscript, work):
     # The environment passes through unchanged, so R finds its packages the
     # standard way (R_LIBS_USER / R_LIBS).
     completed = subprocess.run(
-        [str(rscript), str(HERE / "reference_libraries.R"), str(source), str(work)],
+        [str(rscript), str(HERE / "reference_libraries.R"), "library", str(source), str(work)],
         capture_output=True, text=True, env=dict(os.environ),
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     if completed.returncode != 0:
@@ -946,7 +947,7 @@ def _lib_cosinor(traces, truth):
 # --- Entry point --------------------------------------------------------------
 
 
-def library_comparisons() -> None:
+def library_comparisons() -> str | None:
     """Compare CW with Astropy, statsmodels, memspectrum, zeitgebr, MetaCycle and CosinorPy."""
 
     RESULTS.mkdir(parents=True, exist_ok=True)
@@ -968,6 +969,1651 @@ def library_comparisons() -> None:
             _lib_chi_square(traces, chisq, versions)
             _lib_jtk(traces, truth, jtk, versions)
     _lib_cosinor(traces, truth)
+    return rscript
+
+
+# --- CircaCompare: two-group rhythm comparison ----------------------------------------------------------------------
+# Workbench's differential.compare_rhythms with differential_rule="circacompare" against CircaCompare 0.2.0's
+# circacompare() (R, MIT) on 114 synthetic two-group cases. circacompare starts nls from random values, so it is run at
+# seeds 1, 2 and 3 (set.seed before every call) and beside the exact optimum of its own model ("replica_r": closed-form
+# least squares and analytic Jacobian, our own R code in reference_libraries.R). A Workbench value is identical when it
+# is within max(1e-6 relative, the spread of seeds 1-3 and replica_r) of seed 1, or within 5e-12 relative of replica_r
+# (the development scoring's second clause, there at 1e-9); peaks compare on the circle. The seed-spread clause alone is
+# reported too.
+
+CIRCACOMPARE_SETTINGS = {"differential_rule": "circacompare", "differential_correction": "none"}
+CIRCACOMPARE_RTOL = 1e-6        # relative floor of the identical rule (CircaCompare's own run-to-run spread is wider)
+CIRCACOMPARE_EXACT_RTOL = 5e-12  # relative: Workbench against the exact optimum of CircaCompare's model
+CIRCACOMPARE_EXPECTED = {
+    "group": "114/114",
+    "difference": "108/108",
+    "rhythm": "114/114",
+    "decision": "114/114",
+    "spread_only_cases": "111/114, 89/108, 101/114",
+    "spread_only": "2477/2532",
+    "exact": "2532/2532",
+    "live": "14010/14010",
+}
+_CIRCACOMPARE_PARAMS = ("mesor", "amplitude", "phase")
+#: Output families: the per-case headline counts need every output of the family identical.
+_CIRCACOMPARE_FAMILIES = {
+    "group": [f"{p}_{g}" for p in ("mesor", "amplitude", "peak") for g in ("A", "B")],
+    "difference": [f"{k}_{p}" for p in _CIRCACOMPARE_PARAMS for k in ("diff", "se", "p", "ci_low", "ci_high")],
+    "rhythm": ["rhythm_p_A", "rhythm_p_B"],
+    "decision": ["refused", "rhythmic_A", "rhythmic_B"],
+}
+_CIRCACOMPARE_CIRCULAR = {"peak_A", "peak_B"}
+
+
+def _circacompare_cases():
+    return read(DATA / "circacompare_synthetic_cases.csv").set_index("case")
+
+
+def _circacompare_r_inputs(cases, chunks):
+    """R input text per chunk (case, period, group, unit, time, value), the series' numbers kept as written."""
+    import gzip
+    period_text = {case: line.split(",")[4] for case, line in (
+        (line.split(",")[1], line) for line in (DATA / "circacompare_synthetic_cases.csv").read_text().splitlines()[1:])}
+    names = list(cases.index)
+    owner = {case: i % chunks for i, case in enumerate(names)}  # round robin: cohorts spread over the processes
+    texts = [["case,period,group,unit,time,value"] for _ in range(chunks)]
+    with gzip.open(DATA / "circacompare_synthetic_series.csv.gz", "rt", newline="") as fh:
+        next(fh)
+        for line in fh:
+            _, case, rest = line.rstrip("\n").split(",", 2)
+            texts[owner[case]].append(f"{case},{period_text[case]},{rest}")
+    return ["\n".join(t) + "\n" for t in texts if len(t) > 1]
+
+
+def _circacompare_run_r(cases, rscript, workers):
+    """Run circacompare in up to `workers` R processes (cases split between them; the seeds make that invisible).
+    Returns the reference rows (case, source, output, value as text) sorted, and R's version line."""
+    with tempfile.TemporaryDirectory(prefix="cw_circacompare_r_") as work:
+        work = Path(work)
+        procs = []
+        for i, text in enumerate(_circacompare_r_inputs(cases, max(1, min(workers, len(cases))))):
+            folder = work / f"chunk{i:02d}"
+            folder.mkdir()
+            (folder / "input.csv").write_bytes(text.encode("ascii"))
+            procs.append(subprocess.Popen(
+                [str(rscript), str(HERE / "reference_libraries.R"), "circacompare", str(folder / "input.csv"), str(folder)],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=dict(os.environ),
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)))
+        frames, version = [], ""
+        for i, proc in enumerate(procs):
+            out, err = proc.communicate()
+            if proc.returncode != 0:
+                for other in procs:
+                    if other.poll() is None:
+                        other.kill()
+                        other.communicate()
+                errors = [line for line in err.splitlines() if line.startswith("Error")]
+                raise RuntimeError(errors[-1] if errors else err.strip()[-500:])
+            version = out.strip().splitlines()[-1]
+            frames.append(pd.read_csv(work / f"chunk{i:02d}" / "circacompare.csv", dtype=str, keep_default_na=False))
+    ref = pd.concat(frames, ignore_index=True).sort_values(["case", "source", "output"], kind="stable")
+    return ref.reset_index(drop=True), version
+
+
+def _circacompare_stored_reference():
+    ref = pd.read_csv(DATA / "circacompare_reference.csv.gz", dtype=str, keep_default_na=False)
+    return ref[["case", "source", "output", "value"]].sort_values(["case", "source", "output"], kind="stable") \
+        .reset_index(drop=True)
+
+
+def _circacompare_reference_values(ref, cases):
+    """Reference rows -> {(case, source): {output: value}} in the Workbench's terms (as the development score.py)."""
+    from scipy import stats
+    out = {}
+    for (case, source), g in ref.groupby(["case", "source"], sort=True):
+        text = dict(zip(g["output"], g["value"]))
+        num = {}
+        for k, v in text.items():
+            try:
+                num[k] = float(v)
+            except ValueError:
+                pass
+        P = float(cases.loc[case, "period"])
+        row = {}
+        if source != "replica_r":
+            row["refused"] = float("error" in text)
+        for grp in ("A", "B"):
+            if f"rhythm_p_{grp}" in num:
+                row[f"rhythm_p_{grp}"] = num[f"rhythm_p_{grp}"]
+                if source != "replica_r":
+                    row[f"rhythmic_{grp}"] = float(num[f"rhythm_p_{grp}"] < 0.05)
+        if "coef_k" in num:
+            k, k1, a, a1 = num["coef_k"], num["coef_k1"], num["coef_alpha"], num["coef_alpha1"]
+            phi, phi1 = num["coef_phi"], num["coef_phi1"]
+            hours = P / (2 * np.pi)
+            row.update(mesor_A=k, mesor_B=k + k1, amplitude_A=a, amplitude_B=a + a1,
+                       peak_A=(phi * hours) % P, peak_B=((phi + phi1) * hours) % P,
+                       diff_mesor=k1, diff_amplitude=a1, diff_phase=phi1 * hours,
+                       se_mesor=num["se_k1"], se_amplitude=num["se_alpha1"], se_phase=num["se_phi1"] * hours,
+                       p_mesor=num["pcoef_k1"], p_amplitude=num["pcoef_alpha1"], p_phase=num["pcoef_phi1"])
+            # circacompare reports no interval: the Wald interval from its own SE, t quantile at its N - 6 df.
+            crit = float(stats.t.ppf(0.975, num["df_residual"]))
+            for name in _CIRCACOMPARE_PARAMS:
+                row[f"ci_low_{name}"] = row[f"diff_{name}"] - crit * row[f"se_{name}"]
+                row[f"ci_high_{name}"] = row[f"diff_{name}"] + crit * row[f"se_{name}"]
+        else:  # refused: circa_single on each group alone
+            for grp in ("A", "B"):
+                for name in ("mesor", "amplitude", "peak"):
+                    if f"{name}_{grp}" in num:
+                        row[f"{name}_{grp}"] = num[f"{name}_{grp}"]
+        out[(case, source)] = row
+    return out
+
+
+def _circacompare_cw_one(job):
+    """differential.compare_rhythms on one case: each unit its own series on the case's time grid (NaN where the unit
+    has no sample), groups in label order (CircaCompare's first factor level is group A)."""
+    import warnings
+    warnings.filterwarnings("ignore")
+    from circadian_workbench import differential
+    case, period, time, group, unit, value = job
+    grid = np.unique(time)
+    position = np.searchsorted(grid, time)
+    groups = {}
+    for label in sorted(set(group)):
+        recs = []
+        for name in sorted(set(unit[group == label]), key=lambda u: (len(u), u)):
+            mask = (group == label) & (unit == name)
+            values = np.full(grid.size, np.nan)
+            values[position[mask]] = value[mask]
+            recs.append({"hours": grid.copy(), "values": values, "subject_id": name})
+        groups[label] = recs
+    result = differential.compare_rhythms(groups, {"period_hours": float(period), **CIRCACOMPARE_SETTINGS})
+    out = {"refused": float(result["model"] == "refused")}
+    for row in result["groups"]:
+        out[f"rhythm_p_{row['label']}"] = float(row["rhythm_p_value"])
+        out[f"rhythmic_{row['label']}"] = float(row["rhythmic"])
+    for row in result["parameters"]:
+        short = {"phase": "peak"}.get(row["name"], row["name"])
+        out[f"{short}_A"], out[f"{short}_B"] = float(row["group_a"]), float(row["group_b"])
+        if result["model"] != "refused":
+            for key, field in (("diff", "difference"), ("se", "standard_error"), ("p", "p_value"),
+                               ("ci_low", "ci_low"), ("ci_high", "ci_high")):
+                out[f"{key}_{row['name']}"] = float(row[field])
+    return case, out
+
+
+def _circacompare_gap(a, b, name, period):
+    d = a - b
+    if name in _CIRCACOMPARE_CIRCULAR:
+        d = (d + period / 2) % period - period / 2
+    return abs(d)
+
+
+def _circacompare_score(cases, reference, workbench):
+    rows = []
+    for case in cases.index:
+        P = float(cases.loc[case, "period"])
+        seed1 = reference[(case, "cc_seed1")]
+        pool_sources = [reference.get((case, s), {}) for s in ("cc_seed1", "cc_seed2", "cc_seed3", "replica_r")]
+        exact_ref = reference.get((case, "replica_r"), {})
+        mine = workbench[case]
+        for family, names in _CIRCACOMPARE_FAMILIES.items():
+            for name in names:
+                r = seed1.get(name, np.nan)
+                if np.isnan(r):
+                    continue  # refused by CircaCompare: no differences to score
+                c = mine.get(name, np.nan)
+                row = {"set": cases.loc[case, "set"], "case": case, "family": family, "output": name,
+                       "circacompare_seed1": r, "workbench": c}
+                if family == "decision":
+                    row.update(spread=np.nan, exact_optimum=np.nan, within_spread=pd.NA, within_exact=pd.NA,
+                               identical=bool(r == c))
+                else:
+                    pool = [s[name] for s in pool_sources if not np.isnan(s.get(name, np.nan))]
+                    spread = max((_circacompare_gap(x, y, name, P) for x in pool for y in pool), default=0.0)
+                    rep = exact_ref.get(name, np.nan)
+                    ok = bool(np.isfinite(c) and _circacompare_gap(c, r, name, P) <= max(CIRCACOMPARE_RTOL * abs(r), spread))
+                    within = bool(np.isfinite(c) and np.isfinite(rep) and _circacompare_gap(c, rep, name, P)
+                                  <= CIRCACOMPARE_EXACT_RTOL * max(abs(rep), 1e-300))
+                    row.update(spread=spread, exact_optimum=rep, within_spread=ok, within_exact=within,
+                               identical=ok or within)
+                rows.append(row)
+    return pd.DataFrame(rows)
+
+
+def _circacompare_write(df):
+    columns = ["set", "case", "family", "output", "circacompare_seed1", "exact_optimum", "spread", "workbench",
+               "within_spread", "within_exact", "identical"]
+
+    def fmt(v):
+        if v is None or v is pd.NA:
+            return ""
+        if isinstance(v, (bool, np.bool_)):
+            return "true" if v else "false"
+        if isinstance(v, (float, np.floating)):
+            return "" if np.isnan(v) else repr(float(v))
+        return str(v)
+
+    df = df.sort_values(["set", "case", "family", "output"], kind="stable")
+    lines = [",".join(columns)] + [",".join(fmt(v) for v in r) for r in df[columns].itertuples(index=False)]
+    RESULTS.mkdir(parents=True, exist_ok=True)
+    (RESULTS / "circacompare.csv").write_bytes(("\n".join(lines) + "\n").encode("ascii"))
+
+
+def _circacompare_per_case(df, family, column="identical"):
+    d = df[df.family == family]
+    per_case = d[column].astype(bool).groupby(d["case"]).all()
+    return f"{int(per_case.sum())}/{len(per_case)}"
+
+
+def circacompare_comparison(workers: int, rscript: str | None) -> None:
+    """Workbench's compare_rhythms (differential_rule="circacompare") against CircaCompare 0.2.0."""
+    cases = _circacompare_cases()
+    stored = _circacompare_stored_reference()
+    reference, version = None, None
+    if not rscript:
+        print("Rscript not found: CircaCompare outputs taken from data/circacompare_reference.csv.gz")
+    else:
+        try:
+            reference, version = _circacompare_run_r(cases, rscript, workers)
+        except (OSError, RuntimeError) as error:
+            print(f"Rscript failed ({error}): CircaCompare outputs taken from data/circacompare_reference.csv.gz")
+    label = "Two-group comparison vs CircaCompare 0.2.0"
+    if reference is not None:
+        merged = stored.merge(reference, on=["case", "source", "output"], how="outer", suffixes=("_stored", "_live"))
+        same = int((merged.value_stored == merged.value_live).sum())
+        report(f"{label}, live run (seeds 1-3, exact optimum) equals the stored outputs ({version})",
+               f"{same}/{len(merged)}", CIRCACOMPARE_EXPECTED["live"])
+    else:
+        reference = stored
+    ref = _circacompare_reference_values(reference, cases)
+    series = read(DATA / "circacompare_synthetic_series.csv.gz")
+    jobs = [(case, float(cases.loc[case, "period"]), g["time"].to_numpy(float), g["group"].to_numpy(str),
+             g["unit"].to_numpy(str), g["value"].to_numpy(float)) for case, g in series.groupby("case", sort=True)]
+    workbench = dict(pool_map(_circacompare_cw_one, jobs, workers))
+    df = _circacompare_score(cases, ref, workbench)
+    _circacompare_write(df)
+    rule = f"identical (within CircaCompare's seed spread of seed 1, or within {CIRCACOMPARE_EXACT_RTOL:g} of its model's exact optimum)"
+    report(f"{label}, per-group mesor, amplitude and peak time {rule} (cases)",
+           _circacompare_per_case(df, "group"), CIRCACOMPARE_EXPECTED["group"])
+    report(f"{label}, mesor/amplitude/phase differences, SEs, p-values and Wald 95% CI ends {rule} (cases)",
+           _circacompare_per_case(df, "difference"), CIRCACOMPARE_EXPECTED["difference"])
+    report(f"{label}, per-group rhythmicity p-value {rule} (cases)",
+           _circacompare_per_case(df, "rhythm"), CIRCACOMPARE_EXPECTED["rhythm"])
+    report(f"{label}, refusal and rhythmic calls agree (cases)",
+           _circacompare_per_case(df, "decision"), CIRCACOMPARE_EXPECTED["decision"])
+    scored = df[df.family != "decision"]
+    spread_only = ", ".join(_circacompare_per_case(df, family, "within_spread") for family in ("group", "difference", "rhythm"))
+    report(f"{label}, the same three counts under the seed-spread clause alone (cases)", spread_only,
+           CIRCACOMPARE_EXPECTED["spread_only_cases"])
+    report(f"{label}, values within max({CIRCACOMPARE_RTOL:g} relative, spread of seeds 1-3 and the exact optimum) "
+           f"of seed 1, that clause alone", f"{int(scored.within_spread.astype(bool).sum())}/{len(scored)}",
+           CIRCACOMPARE_EXPECTED["spread_only"])
+    report(f"{label}, values within {CIRCACOMPARE_EXACT_RTOL:g} relative of the exact optimum of its model",
+           f"{int(scored.within_exact.astype(bool).sum())}/{len(scored)}", CIRCACOMPARE_EXPECTED["exact"])
+
+
+CIRCACOMPARE_PANELS = {
+    "group:estimate": ("Per-group mesor and amplitude", "CircaCompare (seed 1)", "Workbench", False),
+    "group:peak": ("Per-group peak time", "CircaCompare peak (h)", "Workbench peak (h)", False),
+    "difference": ("Mesor, amplitude and phase differences", "CircaCompare", "Workbench", False),
+    "se": ("Standard errors of the differences", "CircaCompare", "Workbench", True),
+    "p": ("p-values of the differences", "CircaCompare", "Workbench", True),
+    "ci": ("Wald 95% interval ends", "CircaCompare difference ± t × SE", "Workbench", False),
+    "rhythm": ("Per-group rhythmicity p-value", "CircaCompare", "Workbench", True),
+    "note": ("", "", "", False),
+}
+CIRCACOMPARE_GRID = (2, 4)
+#: For draw(): SUPTITLES["circacompare"] and CAPTIONS["circacompare"].
+CIRCACOMPARE_SUPTITLE = lambda t: ('CircaCompare: with differential_rule="circacompare", Workbench gives the exact '
+                                   "optimum of CircaCompare's model:\nestimates, differences, standard errors and "
+                                   "p-values within its seed-to-seed scatter or 5e-12 of that optimum")
+CIRCACOMPARE_CAPTION = ("One dot per value. Identical = within the spread of CircaCompare's seeds 1-3 and the exact optimum "
+                        "of its model (from seed 1),\nor within 5e-12 of that optimum. CircaCompare reports no interval: "
+                        "its Wald ends are its difference ± t(N - 6) × its SE.")
+
+
+def circacompare_figure_table() -> pd.DataFrame:
+    df = read(RESULTS / "circacompare.csv")
+    df["identical"] = df["identical"].astype(str).str.lower() == "true"
+    panel = {}
+    for name in _CIRCACOMPARE_FAMILIES["group"]:
+        panel[name] = "group:peak" if name.startswith("peak") else "group:estimate"
+    for p in _CIRCACOMPARE_PARAMS:
+        panel.update({f"diff_{p}": "difference", f"se_{p}": "se", f"p_{p}": "p",
+                      f"ci_low_{p}": "ci", f"ci_high_{p}": "ci"})
+    panel.update(rhythm_p_A="rhythm", rhythm_p_B="rhythm")
+    parts = []
+    for key in CIRCACOMPARE_PANELS:
+        if key == "note":
+            continue
+        d = df[df.output.map(panel) == key]
+        parts.append(_rows(key, d.circacompare_seed1, d.workbench, d.identical))
+    cases = df.case.nunique()
+    refused = int(((df.output == "refused") & (df.circacompare_seed1 == 1)).sum())
+    exact = df[df.family != "decision"]
+    n_exact = int((exact.within_exact.astype(str).str.lower() == "true").sum())
+    n_spread = int((exact.within_spread.astype(str).str.lower() == "true").sum())
+    parts.append(_note(
+        f"{cases} synthetic two-group cases (one series\nor 3-10 animals per group).\n"
+        f"Workbench: differential_rule=\"circacompare\".\n"
+        f"CircaCompare 0.2.0 at seeds 1, 2, 3.\n"
+        f"Identical: within max({CIRCACOMPARE_RTOL:g} relative,\nspread of seeds 1-3 and the exact\n"
+        f"optimum) of seed 1 ({n_spread}/{len(exact)}),\nor within {CIRCACOMPARE_EXACT_RTOL:g} of the exact\n"
+        f"optimum ({n_exact}/{len(exact)}).\n"
+        f"{refused} cases refused by both (a group\narrhythmic): no differences."))
+    return pd.concat(parts, ignore_index=True)
+
+
+# ------------------------------------------------------------------------- nonparametric: pyActigraphy and nparACT
+#
+# IS, IV, RA, L5 and M10 (values and start times) on 215 synthetic activity records (DATA/nonparametric_plans.csv,
+# DATA/nonparametric_series.csv.gz; six input sets: library, probes, probes2-4, sampling), one RESULTS file per
+# reference:
+#
+#   nonparametric_pyactigraphy.csv  nonparametric_rule="pyactigraphy", raw and nonparametric_binarize_threshold=4
+#                                   vs pyActigraphy 1.2.2 IS(), IV(), RA(), L5(), M10() (binarize=False, and its
+#                                   defaults binarize=True, threshold=4) and the exported metrics._lmx for the start
+#                                   times (its value equals L5()/M10() on every record)
+#   nonparametric_nparact.csv       nonparametric_rule="nparact", nonparametric_full_days on and off
+#                                   vs nparACT 0.9.1 nparACT_base (fulldays TRUE/FALSE, cutoff 1, plot FALSE; R)
+#
+# Both references are GPL-3 and are run as black boxes: exported functions only, exceptions kept as type and message.
+# Workbench runs through the route a user takes: actions.dispatch("nonparametric") with the record's CSV text as an
+# inline recording (dispatch loads it with io.load_recording, as a file) and the rule's settings as config.
+# Identical (declared in the development round before the port, not tuned here):
+#   pyActigraphy: within 1e-12 relative; start times within 1e-9 h modulo 24 h.
+#   nparACT (prints two decimals): Workbench's value rounded to two decimals as R rounds equals the printed value;
+#   start times equal to the second (nparACT prints a midnight start as "NA").
+#   When the reference refuses a measure (pyActigraphy: RA, L5, M10 on records under a day; nparACT: missing values,
+#   and under a day with fulldays), the Workbench value counts as identical only if it refuses too.
+# nparACT's domain is records sampled at least once a minute (186 of 215): on sparser records it returns numbers but
+# treats each sample as one minute (its start times move with the epoch); the nparact rule refuses them with a note.
+# Needs from run_all.py: DATA, RESULTS, HERE, report, pool_map, np, pd, os, subprocess, tempfile, Path, _rows, _note.
+
+NONPARAMETRIC_EXPECTED = {  # measured with Circadian Workbench 0.21.2 (2026-12-15)
+    "pyactigraphy_raw": "1505/1505",
+    "pyactigraphy_binarized": "1502/1505",
+    "nparact_fulldays": "1302/1302",
+    "nparact_all_days": "1302/1302",
+    "nparact_out_of_domain": "29/29",
+}
+_NONPARAMETRIC_OUTPUTS = ("IS", "IV", "RA", "L5", "M10", "L5_start_h", "M10_start_h")
+_NONPARAMETRIC_CW_KEYS = {"IS": "interdaily_stability", "IV": "intradaily_variability", "RA": "relative_amplitude",
+                          "L5": "l5_mean", "M10": "m10_mean", "L5_start_h": "l5_start_hours",
+                          "M10_start_h": "m10_start_hours"}
+_NONPARAMETRIC_NPAR_FIELDS = {"IS": "IS", "IV": "IV", "RA": "RA", "L5": "L5", "M10": "M10",
+                              "L5_start_h": "L5_starttime", "M10_start_h": "M10_starttime"}
+_NONPARAMETRIC_SETTINGS = {  # setting -> (reference, Workbench config)
+    "raw": ("pyactigraphy", {"nonparametric_rule": "pyactigraphy", "nonparametric_binarize_threshold": None}),
+    "binarized_4": ("pyactigraphy", {"nonparametric_rule": "pyactigraphy", "nonparametric_binarize_threshold": 4}),
+    "fulldays": ("nparact", {"nonparametric_rule": "nparact", "nonparametric_full_days": True}),
+    "all_days": ("nparact", {"nonparametric_rule": "nparact", "nonparametric_full_days": False}),
+}
+_NONPARAMETRIC_COLUMNS = ("set", "record_id", "epoch_seconds", "setting", "output", "reference_value",
+                          "reference_refused", "reference_message", "cw_value", "cw_refused", "cw_note",
+                          "reference_hours", "cw_hours", "exact")
+
+
+def _nonparametric_records():
+    """{record_id: (plan, times, activity strings)} with the times rebuilt from each record's start and epoch."""
+    plans = pd.read_csv(DATA / "nonparametric_plans.csv", dtype=str, keep_default_na=False)
+    series = pd.read_csv(DATA / "nonparametric_series.csv.gz", dtype=str, keep_default_na=False)
+    groups = {rid: g["activity"].tolist() for rid, g in series.groupby("record_id", sort=False)}
+    records = {}
+    for plan in plans.to_dict("records"):
+        epoch = int(plan["epoch_seconds"])
+        values = groups[plan["record_id"]]
+        absent = int(plan["absent_samples"] or 0)
+        k = np.arange(len(values) + absent, dtype=np.int64)
+        if absent:
+            first = int(plan["absent_from_sample"])
+            k = k[(k < first) | (k >= first + absent)]
+        times = list((pd.Timestamp(plan["start"]) + pd.to_timedelta(k * epoch, unit="s")).strftime("%Y-%m-%d %H:%M:%S"))
+        records[plan["record_id"]] = (plan, times, values)
+    return records
+
+
+def _nonparametric_hours(value):
+    """'HH:MM:SS', 'NA' (nparACT's midnight), hours or a number string -> clock hours in [0, 24); NaN if none."""
+    if isinstance(value, str) and ":" not in value and value not in ("NA", ""):
+        value = float(value) if value not in ("NaN", "nan", "ERR") else np.nan
+    if isinstance(value, str):
+        if value in ("NA", "NaN", "nan", ""):
+            return 0.0 if value == "NA" else np.nan
+        h, m, s = (int(part) for part in value.split(":"))
+        return (h * 3600 + m * 60 + s) / 3600.0
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return np.nan
+    return v % 24.0 if np.isfinite(v) else np.nan
+
+
+def _nonparametric_r_round(x, digits=2):
+    """R's round(x, digits) at these magnitudes: the nearer decimal neighbour, ties to the even last digit."""
+    import math
+    if x is None or not np.isfinite(x):
+        return np.nan
+    m = 10 ** digits
+    lo, hi = math.floor(x * m) / m, math.ceil(x * m) / m
+    if abs(x - lo) < abs(hi - x):
+        return lo
+    if abs(hi - x) < abs(x - lo):
+        return hi
+    return lo if round(lo * m) % 2 == 0 else hi
+
+
+def _nonparametric_same(reference, output, ref_value, mine):
+    """The development scorer's rule: is Workbench's value identical to the reference's?"""
+    if output.endswith("start_h"):
+        r, c = _nonparametric_hours(ref_value), _nonparametric_hours(mine)
+        if np.isnan(r) or np.isnan(c):
+            return bool(np.isnan(r) and np.isnan(c))
+        d = abs((c - r + 12) % 24 - 12)
+        if reference == "nparact":
+            return round(d * 3600) == 0 and not (isinstance(mine, str) and isinstance(ref_value, str) and mine != ref_value)
+        return d < 1e-9
+    try:
+        r = float(ref_value)
+    except (TypeError, ValueError):
+        r = np.nan
+    c = float(mine) if mine is not None else np.nan
+    if np.isnan(r) or np.isnan(c):
+        return bool(np.isnan(r) and np.isnan(c))
+    if reference == "nparact":
+        return _nonparametric_r_round(c) == r
+    return abs(c - r) <= 1e-12 * max(1.0, abs(r))
+
+
+def _nonparametric_pyactigraphy(times, activity, epoch):
+    """pyActigraphy 1.2.2 on one record, as the development runner calls it: {setting: {output: text}}, None if the
+    package is not installed. Text is repr of the value, "NaN", or "ERR" where the call raised."""
+    import io
+    import warnings
+    try:
+        warnings.filterwarnings("ignore")
+        from pyActigraphy.io import BaseRaw
+        from pyActigraphy.metrics import _lmx
+    except Exception:  # noqa: BLE001 - not installed, or installed without a dependency
+        return None
+    frame = pd.read_csv(io.StringIO("time,activity\n" + "".join(f"{t},{a}\n" for t, a in zip(times, activity))),
+                        keep_default_na=True, na_values=["NA"])
+    index = pd.DatetimeIndex(pd.to_datetime(frame["time"]))
+    freq = pd.Timedelta(seconds=epoch)
+    data = pd.Series(pd.to_numeric(frame["activity"], errors="coerce").to_numpy(float), index=index,
+                     name="activity").asfreq(freq)  # pyActigraphy's own readers give a regular index (absent -> NA)
+    raw = BaseRaw(name="r", uuid="r", format="Pandas", axial_mode=None, start_time=index[0],
+                  period=index[-1] - index[0] + freq, frequency=freq, data=data, light=None)
+
+    def text(value):
+        if isinstance(value, pd.Timedelta):
+            value = value.total_seconds() / 3600.0
+        value = float(value)
+        return "NaN" if np.isnan(value) else repr(value)
+
+    out = {}
+    for setting, kwargs in (("raw", {"binarize": False}), ("binarized_4", {"binarize": True, "threshold": 4})):
+        row, messages = {}, []
+        for name, call in (("IS", lambda: raw.IS(freq="1H", **kwargs)), ("IV", lambda: raw.IV(freq="1H", **kwargs)),
+                           ("RA", lambda: raw.RA(**kwargs)), ("L5", lambda: raw.L5(**kwargs)),
+                           ("M10", lambda: raw.M10(**kwargs))):
+            try:
+                row[name] = text(call())
+            except Exception as exc:  # noqa: BLE001 - a refusal is a result
+                row[name] = "ERR"
+                messages.append(f"{name}: {type(exc).__name__}: {str(exc)[:80]}")
+        try:
+            series = raw.binarized_data(kwargs["threshold"]) if kwargs["binarize"] else raw.data
+            row["L5_start_h"] = text(_lmx(series, "5h", lowest=True)[0])
+            row["M10_start_h"] = text(_lmx(series, "10h", lowest=False)[0])
+        except Exception as exc:  # noqa: BLE001
+            row["L5_start_h"] = row["M10_start_h"] = "ERR"
+            messages.append(f"_lmx: {type(exc).__name__}: {str(exc)[:80]}")
+        row["message"] = "; ".join(messages)
+        out[setting] = row
+    return out
+
+
+def _nonparametric_one(job):
+    """One record: Workbench under each setting (and pyActigraphy when installed)."""
+    rid, epoch, times, activity, settings, run_pyactigraphy = job
+    import warnings
+    from circadian_workbench import actions
+    warnings.filterwarnings("ignore")
+    values = pd.to_numeric(pd.Series(activity).replace("NA", "nan"), errors="coerce")
+    text = "timestamp,activity\n" + "\n".join(
+        f"{t},{'' if np.isnan(v) else v}" for t, v in zip(times, values.tolist()))
+    cw = {}
+    for setting in settings:
+        # The record's CSV text as an inline recording: dispatch loads it with io.load_recording, as for a file.
+        result = actions.dispatch("nonparametric", {"recording": {"inline": {"text": text, "filename": "record.csv"}},
+                                                    "config": dict(_NONPARAMETRIC_SETTINGS[setting][1])})
+        if not result.get("ok", True):
+            raise RuntimeError(f"{rid} {setting}: {str(result.get('error'))[:200]}")
+        payload = result.get("result", result)
+        cw[setting] = {o: (np.nan if payload.get(k) is None else float(payload[k]))
+                       for o, k in _NONPARAMETRIC_CW_KEYS.items()} | {"note": payload.get("note") or ""}
+    reference = _nonparametric_pyactigraphy(times, activity, epoch) if run_pyactigraphy else None
+    return rid, cw, reference
+
+
+def _nonparametric_start_r(records, rscript, processes, work):
+    """Start nparACT_base on the in-domain records in up to `processes` R processes (records balanced by sample
+    count; nparACT draws no random numbers, so the split changes no value). Returns the running processes."""
+    loads = [0] * max(1, min(processes, len(records)))
+    chunks = [[] for _ in loads]
+    for rid in sorted(records, key=lambda r: (-len(records[r][2]), r)):
+        i = loads.index(min(loads))
+        loads[i] += len(records[rid][2])
+        chunks[i].append(rid)
+    procs = []
+    for i, chunk in enumerate(chunks):
+        folder = work / f"chunk{i:02d}"
+        folder.mkdir()
+        lines = ["record_id,epoch_seconds,time,activity"]
+        for rid in chunk:
+            plan, times, activity = records[rid]
+            lines.extend(f"{rid},{plan['epoch_seconds']},{t},{a}" for t, a in zip(times, activity))
+        (folder / "input.csv").write_bytes(("\n".join(lines) + "\n").encode("ascii"))
+        procs.append((folder, subprocess.Popen(
+            [str(rscript), str(HERE / "reference_libraries.R"), "nonparametric", str(folder / "input.csv"), str(folder)],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=dict(os.environ),
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))))
+    return procs
+
+
+def _nonparametric_collect_r(procs):
+    """nparACT's rows (as text) keyed by (record_id, setting), and R's version line."""
+    rows, version, failure = {}, "", None
+    for folder, proc in procs:
+        out, err = proc.communicate()
+        if proc.returncode != 0:
+            errors = [line for line in err.splitlines() if line.startswith("Error")]
+            failure = failure or (errors[-1] if errors else err.strip()[-500:])
+            continue
+        version = out.strip().splitlines()[-1]
+        frame = pd.read_csv(folder / "nparact.csv", dtype=str, keep_default_na=False)
+        rows.update({(r["record_id"], r["setting"]): r for r in frame.to_dict("records")})
+    if failure:
+        raise RuntimeError(failure)
+    return rows, version
+
+
+def _nonparametric_stored(name):
+    """Reference values of a stored results file: {(record_id, setting, output): (value, refused, message)}."""
+    path = RESULTS / name
+    if not path.exists():
+        return None
+    frame = pd.read_csv(path, dtype=str, keep_default_na=False)
+    return {(r["record_id"], r["setting"], r["output"]): (r["reference_value"], r["reference_refused"] == "true",
+                                                         r["reference_message"])
+            for r in frame.to_dict("records")}
+
+
+def _nonparametric_text(value):
+    if isinstance(value, (bool, np.bool_)):
+        return "true" if value else "false"
+    if isinstance(value, (float, np.floating)):
+        return "" if np.isnan(value) else repr(float(value))
+    return '"' + str(value).replace('"', '""') + '"' if any(c in str(value) for c in ',"\n') else str(value)
+
+
+def _nonparametric_write(name, rows):
+    rows = sorted(rows, key=lambda r: (r["record_id"], r["setting"], _NONPARAMETRIC_OUTPUTS.index(r["output"])))
+    lines = [",".join(_NONPARAMETRIC_COLUMNS)]
+    lines.extend(",".join(_nonparametric_text(r[c]) for c in _NONPARAMETRIC_COLUMNS) for r in rows)
+    (RESULTS / name).write_bytes(("\n".join(lines) + "\n").encode("utf-8"))
+    return pd.DataFrame(rows)
+
+
+def _nonparametric_row(plan, setting, output, ref_value, ref_refused, ref_message, cw):
+    reference = _NONPARAMETRIC_SETTINGS[setting][0]
+    mine = cw[output]
+    cw_refused = bool(cw["note"]) and np.isnan(mine)
+    exact = cw_refused if ref_refused else _nonparametric_same(reference, output, ref_value, mine)
+    start = output.endswith("start_h")
+    if ref_refused:
+        ref_number = np.nan
+    elif start:
+        ref_number = _nonparametric_hours(ref_value)
+    else:
+        try:
+            ref_number = float(ref_value)
+        except ValueError:
+            ref_number = np.nan
+    return {"set": plan["set"], "record_id": plan["record_id"], "epoch_seconds": plan["epoch_seconds"],
+            "setting": setting, "output": output, "reference_value": "" if ref_refused else ref_value,
+            "reference_refused": bool(ref_refused), "reference_message": ref_message, "cw_value": mine,
+            "cw_refused": cw_refused, "cw_note": cw["note"], "reference_hours": ref_number if start else np.nan,
+            "cw_hours": _nonparametric_hours(mine) if start else np.nan, "exact": bool(exact)}
+
+
+def _nonparametric_have_pyactigraphy():
+    import importlib.util
+    return importlib.util.find_spec("pyActigraphy") is not None
+
+
+def nonparametric_comparison(workers: int, rscript: str | None) -> None:
+    """Workbench's pyactigraphy and nparact rules against pyActigraphy 1.2.2 and nparACT 0.9.1."""
+
+    RESULTS.mkdir(parents=True, exist_ok=True)
+    records = _nonparametric_records()
+    in_domain = {rid: rec for rid, rec in records.items() if int(rec[0]["epoch_seconds"]) <= 60}
+    have_pyactigraphy = _nonparametric_have_pyactigraphy()
+    jobs = [(rid, int(plan["epoch_seconds"]), times, activity,
+             ("raw", "binarized_4", "fulldays", "all_days"), have_pyactigraphy)
+            for rid, (plan, times, activity) in records.items()]
+    # nparACT runs in its own R processes while Workbench and pyActigraphy run in the worker pool.
+    reference, procs, r_error = None, [], None
+    with tempfile.TemporaryDirectory(prefix="cw_nonparametric_r_") as work:
+        if rscript:
+            try:
+                procs = _nonparametric_start_r(in_domain, rscript, workers, Path(work))
+            except OSError as error:
+                r_error = error
+        try:
+            runs = {rid: (cw, ref) for rid, cw, ref in pool_map(_nonparametric_one, jobs, workers)}
+        finally:
+            if procs:
+                try:
+                    reference, _ = _nonparametric_collect_r(procs)
+                except (OSError, RuntimeError) as error:
+                    r_error = error
+
+    # pyActigraphy (if it could not be imported in any worker, every record takes the stored outputs)
+    live = all(ref is not None for _, ref in runs.values())
+    stored = None if live else _nonparametric_stored("nonparametric_pyactigraphy.csv")
+    if not live:
+        print("pyActigraphy not importable: its outputs taken from the stored results/nonparametric_pyactigraphy.csv")
+    rows = []
+    for rid, (plan, _, _) in records.items():
+        cw, ref = runs[rid]
+        for setting in ("raw", "binarized_4"):
+            for output in _NONPARAMETRIC_OUTPUTS:
+                if live:
+                    value = ref[setting][output]
+                    refused, message = value == "ERR", (ref[setting]["message"] if value == "ERR" else "")
+                else:
+                    value, refused, message = stored[(rid, setting, output)]
+                rows.append(_nonparametric_row(plan, setting, output, value, refused, message, cw[setting]))
+    py = _nonparametric_write("nonparametric_pyactigraphy.csv", rows)
+
+    # nparACT
+    stored = None
+    if not rscript:
+        print("Rscript not found: nparACT outputs taken from the stored results/nonparametric_nparact.csv")
+    elif r_error is not None:
+        print(f"Rscript failed ({r_error}): nparACT outputs taken from the stored results/nonparametric_nparact.csv")
+    if reference is None:
+        stored = _nonparametric_stored("nonparametric_nparact.csv")
+    rows = []
+    for rid, (plan, _, _) in in_domain.items():
+        cw = runs[rid][0]
+        for setting in ("fulldays", "all_days"):
+            for output in _NONPARAMETRIC_OUTPUTS:
+                if reference is not None:
+                    r = reference[(rid, setting)]
+                    refused, value = r["refused"] == "1", r[_NONPARAMETRIC_NPAR_FIELDS[output]]
+                    if not output.endswith("start_h") and not refused:  # %.17g from R -> repr of the same double
+                        value = repr(float(value)) if value else "NaN"
+                    value, message = ("" if refused else value), r["message"]
+                else:
+                    value, refused, message = stored[(rid, setting, output)]
+                rows.append(_nonparametric_row(plan, setting, output, value, refused, message, cw[setting]))
+    npar = _nonparametric_write("nonparametric_nparact.csv", rows)
+
+    def count(frame, setting):
+        d = frame[frame.setting == setting]
+        return f"{int(d.exact.sum())}/{len(d)}"
+
+    report("Nonparametric vs pyActigraphy 1.2.2, raw counts (IS, IV, RA, L5, M10, L5/M10 start; 215 records)",
+           count(py, "raw"), NONPARAMETRIC_EXPECTED["pyactigraphy_raw"])
+    report("Nonparametric vs pyActigraphy 1.2.2, binarized at 4 (start-time ties: 3 misses)",
+           count(py, "binarized_4"), NONPARAMETRIC_EXPECTED["pyactigraphy_binarized"])
+    report("Nonparametric vs nparACT 0.9.1 nparACT_base, fulldays (186 records sampled at least once a minute)",
+           count(npar, "fulldays"), NONPARAMETRIC_EXPECTED["nparact_fulldays"])
+    report("Nonparametric vs nparACT 0.9.1 nparACT_base, all days",
+           count(npar, "all_days"), NONPARAMETRIC_EXPECTED["nparact_all_days"])
+    sparse = [rid for rid, (plan, _, _) in records.items() if int(plan["epoch_seconds"]) > 60]
+    refused = sum(all(runs[rid][0][s]["note"] and all(np.isnan(runs[rid][0][s][o]) for o in _NONPARAMETRIC_OUTPUTS)
+                      for s in ("fulldays", "all_days")) for rid in sparse)
+    report('Nonparametric, nparact rule refuses records sampled less often than once a minute (both settings)',
+           f"{refused}/{len(sparse)}", NONPARAMETRIC_EXPECTED["nparact_out_of_domain"])
+
+
+NONPARAMETRIC_PANELS = {
+    "pyactigraphy:indices": ("IS, IV and RA vs pyActigraphy", "pyActigraphy", "Workbench", False),
+    "pyactigraphy:lmx": ("L5 and M10 vs pyActigraphy", "pyActigraphy", "Workbench", False),
+    "pyactigraphy:start_raw": ("L5/M10 start, raw counts", "pyActigraphy start (h)", "Workbench start (h)", False),
+    "pyactigraphy:start_binarized": ("L5/M10 start, binarized at 4", "pyActigraphy start (h)", "Workbench start (h)",
+                                     False),
+    "nparact:indices": ("IS, IV and RA vs nparACT", "nparACT (printed)", "Workbench", False),
+    "nparact:lmx": ("L5 and M10 vs nparACT", "nparACT (printed)", "Workbench", False),
+    "nparact:start": ("L5/M10 start vs nparACT", "nparACT start (h)", "Workbench start (h)", False),
+    "note": ("", "", "", False),
+}
+NONPARAMETRIC_GRID = (2, 4)
+
+
+def _nonparametric_float(text):
+    try:
+        return float(text)
+    except ValueError:  # "", "ERR", a clock time
+        return np.nan
+
+
+def nonparametric_figure_table() -> pd.DataFrame:
+    def load(name):
+        d = pd.read_csv(RESULTS / name, dtype=str, keep_default_na=False)
+        d["exact"] = d["exact"] == "true"
+        d["reference_refused"] = d["reference_refused"] == "true"
+        start = d.output.str.endswith("start_h")
+        value = d.reference_value.map(_nonparametric_float).where(~d.reference_refused)
+        d["x"] = np.where(start, d.reference_hours.map(_nonparametric_float), value)
+        d["y"] = np.where(start, d.cw_hours.map(_nonparametric_float), d.cw_value.map(_nonparametric_float))
+        return d
+
+    py, npar = load("nonparametric_pyactigraphy.csv"), load("nonparametric_nparact.csv")
+
+    def part(key, d):
+        return _rows(key, d.x, d.y, d.exact.to_numpy(), output=d.output.to_numpy(), setting=d.setting.to_numpy())
+
+    index, lmx, start = ["IS", "IV", "RA"], ["L5", "M10"], ["L5_start_h", "M10_start_h"]
+    parts = [part("pyactigraphy:indices", py[py.output.isin(index)]),
+             part("pyactigraphy:lmx", py[py.output.isin(lmx)]),
+             part("pyactigraphy:start_raw", py[py.output.isin(start) & (py.setting == "raw")]),
+             part("pyactigraphy:start_binarized", py[py.output.isin(start) & (py.setting == "binarized_4")]),
+             part("nparact:indices", npar[npar.output.isin(index)]),
+             part("nparact:lmx", npar[npar.output.isin(lmx)]),
+             part("nparact:start", npar[npar.output.isin(start)])]
+
+    def count(d, setting):
+        d = d[d.setting == setting]
+        return f"{int(d.exact.sum())}/{len(d)}"
+
+    undrawn = lambda d: int((d.exact & ~(np.isfinite(d.x) & np.isfinite(d.y))).sum())  # noqa: E731
+    parts.append(_note(
+        "Identical values (IS, IV, RA, L5, M10,\nL5 and M10 start) per setting:\n"
+        f"pyActigraphy raw {count(py, 'raw')}\n"
+        f"pyActigraphy binarized at 4 {count(py, 'binarized_4')}\n"
+        f"nparACT fulldays {count(npar, 'fulldays')}\n"
+        f"nparACT all days {count(npar, 'all_days')}\n\n"
+        "Binarized misses: start times where\nthe 0/1 average day has exactly tied\n"
+        "windows and pyActigraphy picks a later one.\n\n"
+        f"Refused or NaN in both ({undrawn(py)} pyActigraphy,\n{undrawn(npar)} nparACT values): identical, not drawn.\n"
+        f"nparACT: the {py.record_id.nunique() - npar.record_id.nunique()} records sampled less often\n"
+        "than once a minute are outside its\ndomain (not scored; the nparact rule\nrefuses them with a note)."))
+    return pd.concat(parts, ignore_index=True)
+
+
+# --- RAIN and eJTK: rank-based rhythmicity tests for sparse time courses --------------------------------------------
+# 1. eJTK: Workbench's rhythm_detection.rhythmicity(method="ejtk") with ejtk_rule="hutchison" against the published
+#    eJTK program (alanlhutchison/empirical-JTK_CYCLE-with-asymmetry, commit 0159108, MIT). The program needs Python 2.7,
+#    so it cannot run here: its outputs were frozen in the development home, under the seeds in
+#    data/rain_ejtk_ejtk_plans.csv, and ship as data/rain_ejtk_ejtk_reference.csv.gz (as BioDare2's outputs do).
+#    Workbench runs live on the same batches with the same seeds (its Gaussian null is drawn from NumPy's legacy
+#    generator seeded with jtk_seed, as the program's harness seeded it, so reruns are byte-identical).
+# 2. RAIN: rhythmicity(method="rain") with rain_rule="rain" (rain's own p) against Bioconductor rain 1.48.0's rain()
+#    (R, GPL-2, called as a black box), live through Rscript; independent and longitudinal methods.
+# Synthetic inputs only (data/rain_ejtk_*.csv): 2 h and 4 h sampling, 24 h and 48 h spans, 1-3 replicates, missing
+# samples, six waveform shapes, white and AR(1) noise. RAIN runs a fixed subset (data/rain_ejtk_meta.csv, column rain).
+
+#: eJTK settings: ejtk_rule is not the default ("workbench"); ejtk_permutations (the program's 1000 null draws) and
+#: jtk_correction (the program's GammaBH) are the defaults, pinned on purpose. jtk_periods, jtk_phase_step_hours and
+#: jtk_seed come from each plan of the program's run.
+RAIN_EJTK_EJTK_SETTINGS = {"ejtk_rule": "hutchison", "ejtk_permutations": 1000, "jtk_correction": "bh"}
+#: RAIN settings: rain_rule is not the default ("workbench", a permutation p); rain_period_hours and jtk_correction are
+#: the defaults, pinned on purpose. rain_method, rain_period_delta_hours and rain_peak_border come from each plan.
+RAIN_EJTK_RAIN_SETTINGS = {"rain_rule": "rain", "rain_period_hours": 24.0, "jtk_correction": "bh"}
+#: RAIN plans of the development home (bonf37 is left out: rain's adjp.method="Bonferroni" has no Workbench setting;
+#: rhythmicity() corrects over rain's models with its adaptive Benjamini-Hochberg, adjp.method="ABH").
+RAIN_EJTK_RAIN_PLANS = {
+    "ind37": {"rain_method": "independent", "rain_period_delta_hours": 0.0, "rain_peak_border": [0.3, 0.7]},
+    "ind19": {"rain_method": "independent", "rain_period_delta_hours": 0.0, "rain_peak_border": [0.1, 0.9]},
+    "ind37d4": {"rain_method": "independent", "rain_period_delta_hours": 4.0, "rain_peak_border": [0.3, 0.7]},
+    "long37": {"rain_method": "longitudinal", "rain_period_delta_hours": 0.0, "rain_peak_border": [0.3, 0.7]},
+}
+RAIN_EJTK_TOL = 1e-12          # absolute: eJTK period, phase (h) and tau (the development home's rule)
+RAIN_EJTK_TOL_GAMMA_P = 0.005  # relative: eJTK GammaP (SciPy's Gamma fit has moved since the program's SciPy 1.2.3)
+RAIN_EJTK_ALPHA = 0.05         # RAIN: rhythmic call
+RAIN_EJTK_CW_CHUNK = 8         # RAIN: series per Workbench job
+
+# Measured with Circadian Workbench 0.21.2 and rain 1.48.0 (2026-12-15); report() compares against these.
+RAIN_EJTK_EXPECTED = {
+    "ejtk_exact": "913/913, 911/913, 908/913",
+    "ejtk_gamma": "890/913",
+    "ejtk_gamma_max": "5.1e-03",
+    "rain_long": "509/509, 509/509, 509/509, 509/509",
+    "rain_equal": "964/964, 964/964, 964/964, 964/964",
+    "rain_unequal": "310/563, 550/563, 530/563, 540/563",
+    "rain_unequal_call": "554/563",
+    "rain_call": "2027/2036",
+}
+
+
+def _rain_ejtk_fmt(value):
+    if value is None:
+        return ""
+    if isinstance(value, (bool, np.bool_)):
+        return "true" if value else "false"
+    if isinstance(value, (int, np.integer)):
+        return str(int(value))
+    if isinstance(value, (float, np.floating)):
+        value = float(value)
+        return "" if np.isnan(value) else repr(value)
+    return str(value)
+
+
+def _rain_ejtk_write(name, rows, keys):
+    rows = sorted(rows, key=lambda r: tuple(r[k] for k in keys))
+    columns = list(rows[0])
+    lines = [",".join(columns)] + [",".join(_rain_ejtk_fmt(r[c]) for c in columns) for r in rows]
+    RESULTS.mkdir(parents=True, exist_ok=True)
+    (RESULTS / name).write_bytes(("\n".join(lines) + "\n").encode("ascii"))
+
+
+def _rain_ejtk_inputs():
+    """Per (set, design): the series grouped by sampling times, groups in the development home's order (by "%g" text
+    of the times), series in meta order. Returns {(set, design): [(times, [(series_id, values, rain)])]}."""
+    meta = pd.read_csv(DATA / "rain_ejtk_meta.csv", dtype={"series_id": str, "set": str, "design": str})
+    samples = pd.read_csv(DATA / "rain_ejtk_series.csv.gz", dtype={"series_id": str}, float_precision="round_trip")
+    by_id = {sid: g.sort_values("sample") for sid, g in samples.groupby("series_id", sort=False)}
+    out = {}
+    for (s, d), m in meta.groupby(["set", "design"], sort=True):
+        groups = {}
+        for sid, rain in zip(m.series_id, m.rain):
+            g = by_id[sid]
+            groups.setdefault(tuple(g.time_h.astype(float)), []).append((sid, g.value.to_numpy(float), bool(rain)))
+        out[(s, d)] = [(np.array(k), groups[k]) for k in sorted(groups, key=lambda k: tuple("%g" % v for v in k))]
+    return out
+
+
+# --- 1. eJTK ------------------------------------------------------------------------------------------------------
+
+def _rain_ejtk_ejtk_one(job):
+    from circadian_workbench import rhythm_detection
+    key, times, members, settings = job
+    result = rhythm_detection.rhythmicity([(sid, v) for sid, v, _ in members], times, settings, method="ejtk")
+    return key, [(r["label"], r["status"], r["period_hours"], r["phase_hours"], r["tau"], r["p_value"])
+                 for r in result["rows"]]
+
+
+def _rain_ejtk_ejtk(inputs, workers):
+    plans = pd.read_csv(DATA / "rain_ejtk_ejtk_plans.csv", dtype=str)
+    ref = pd.read_csv(DATA / "rain_ejtk_ejtk_reference.csv.gz", dtype={"series_id": str, "group": int},
+                      float_precision="round_trip")
+    ref = {(r.plan, r.set, r.design, r.group, r.series_id): r for r in ref.itertuples()}
+    jobs = []
+    for p in plans.itertuples():
+        periods = [float(v) for v in p.periods.split(";")]
+        phases = [float(v) for v in p.phases.split(";")]
+        step = phases[1] - phases[0]
+        # Workbench builds the program's phase list as 0, step, ... below the longest period, widths without the 0.
+        grid = np.arange(0.0, max(periods), step)
+        assert np.array_equal(grid, phases) and np.array_equal(grid[1:], [float(v) for v in p.widths.split(";")])
+        settings = {**RAIN_EJTK_EJTK_SETTINGS, "jtk_periods": periods, "jtk_phase_step_hours": step,
+                    "jtk_seed": int(p.seed)}
+        for gi, (times, members) in enumerate(inputs[(p.set, p.design)]):
+            jobs.append(((p.plan, p.set, p.design, gi), times, members, settings))
+    jobs.sort(key=lambda j: -j[1].size * len(j[2]))
+    rows = []
+    for key, fitted in pool_map(_rain_ejtk_ejtk_one, jobs, workers):
+        for sid, status, period, phase, tau, p in fitted:
+            r = ref.get((*key, sid))
+            in_program, tested = r is not None, status == "ok"
+            rows.append({"plan": key[0], "set": key[1], "design": key[2], "group": key[3], "series_id": sid,
+                         "in_program_output": in_program, "tested_by_workbench": tested,
+                         "program_period_hours": float(r.period) if in_program else np.nan, "cw_period_hours": period,
+                         "program_phase_hours": float(r.phase) if in_program else np.nan, "cw_phase_hours": phase,
+                         "program_tau": float(r.tau) if in_program else np.nan, "cw_tau": tau,
+                         "program_gamma_p": float(r.gamma_p) if in_program else np.nan, "cw_gamma_p": p})
+    for row in rows:
+        scored = row["in_program_output"] and row["tested_by_workbench"]
+        for k in ("period_hours", "phase_hours", "tau"):
+            row[f"{k.split('_')[0]}_same"] = scored and abs(row[f"program_{k}"] - row[f"cw_{k}"]) <= RAIN_EJTK_TOL
+        row["gamma_p_rel_diff"] = float(_lib_rel([row["program_gamma_p"]], [row["cw_gamma_p"]])[0]) if scored else np.nan
+        row["gamma_p_within"] = scored and row["gamma_p_rel_diff"] <= RAIN_EJTK_TOL_GAMMA_P
+    _rain_ejtk_write("rain_ejtk_ejtk.csv", rows, ("plan", "set", "design", "group", "series_id"))
+    return pd.DataFrame(rows)
+
+
+def _rain_ejtk_ejtk_report(df):
+    d = df[df.in_program_output.astype(bool)]
+    n = len(d)
+    label = 'eJTK ejtk_rule="hutchison" vs the published eJTK program (commit 0159108, frozen outputs)'
+    report(f"{label}, identical within {RAIN_EJTK_TOL:g}: period, phase, tau",
+           ", ".join(f"{int(d[c].astype(bool).sum())}/{n}" for c in ("period_same", "phase_same", "tau_same")),
+           RAIN_EJTK_EXPECTED["ejtk_exact"])
+    report(f"{label}, GammaP within {100 * RAIN_EJTK_TOL_GAMMA_P:g}% (relative)",
+           f"{int(d.gamma_p_within.astype(bool).sum())}/{n}", RAIN_EJTK_EXPECTED["ejtk_gamma"])
+    same_template = d.tau_same.astype(bool) & d.phase_same.astype(bool) & d.period_same.astype(bool)
+    report(f"{label}, largest GammaP relative difference where the best template agrees",
+           f"{d.gamma_p_rel_diff[same_template].max():.1e}", RAIN_EJTK_EXPECTED["ejtk_gamma_max"])
+
+
+# --- 2. RAIN ------------------------------------------------------------------------------------------------------
+
+def _rain_ejtk_layout(times):
+    """rain()'s deltat and nr.series for a sampling schedule (as Workbench lays it out)."""
+    distinct, counts = np.unique(times, return_counts=True)
+    return float(np.min(np.diff(distinct))), int(counts.max())
+
+
+def _rain_ejtk_units(inputs):
+    """One unit per plan and RAIN series: (plan, set, design, series_id, times, values)."""
+    units = []
+    for plan in RAIN_EJTK_RAIN_PLANS:
+        for (s, d), groups in sorted(inputs.items()):
+            for times, members in groups:
+                units.extend((plan, s, d, sid, times, v) for sid, v, rain in members if rain)
+    return units
+
+
+def _rain_ejtk_cost(unit):
+    """Relative cost of rain() on one series, to balance the R processes (measured: it grows with the cube of the
+    sample count, about 3x under a period window, 3x with missing samples and 12x with missing samples at 24)."""
+    plan, _, _, _, times, values = unit
+    missing = bool(np.isnan(values).any())
+    return times.size ** 3 * (3 if RAIN_EJTK_RAIN_PLANS[plan]["rain_period_delta_hours"] else 1) \
+        * ((12 if times.size >= 24 else 3) if missing else 1)
+
+
+def _rain_ejtk_start_r(units, rscript, workers):
+    """Start rain() on every unit in up to `workers` R processes (greedy split by cost); they run while Workbench
+    does. Returns what _rain_ejtk_collect_r needs."""
+    chunks = max(1, min(workers, len(units)))
+    load, owner = [0.0] * chunks, {}
+    for i in sorted(range(len(units)), key=lambda i: -_rain_ejtk_cost(units[i])):
+        c = int(np.argmin(load))
+        load[c] += _rain_ejtk_cost(units[i])
+        owner[i] = c
+    texts = [["plan,set,design,series_id,sample,value,deltat,period,period_delta,peak_lo,peak_hi,method,replicates,"
+              "na_rm"] for _ in range(chunks)]
+    for i, (plan, s, d, sid, times, values) in enumerate(units):
+        cfg = RAIN_EJTK_RAIN_PLANS[plan]
+        deltat, replicates = _rain_ejtk_layout(times)
+        na_rm = "TRUE" if s == "missing" else "FALSE"  # as the development home ran rain()
+        tail = (f"{deltat!r},{RAIN_EJTK_RAIN_SETTINGS['rain_period_hours']!r},{cfg['rain_period_delta_hours']!r},"
+                f"{cfg['rain_peak_border'][0]!r},{cfg['rain_peak_border'][1]!r},{cfg['rain_method']},{replicates},{na_rm}")
+        texts[owner[i]].extend(f"{plan},{s},{d},{sid},{k + 1},{'NA' if np.isnan(v) else repr(float(v))},{tail}"
+                               for k, v in enumerate(values))
+    work = tempfile.TemporaryDirectory(prefix="cw_rain_ejtk_r_")
+    procs = []
+    try:
+        for i, text in enumerate(texts):
+            if len(text) == 1:
+                continue
+            folder = Path(work.name) / f"chunk{i:02d}"
+            folder.mkdir()
+            (folder / "input.csv").write_bytes(("\n".join(text) + "\n").encode("ascii"))
+            procs.append((folder, subprocess.Popen(
+                [str(rscript), str(HERE / "reference_libraries.R"), "rain_ejtk", str(folder / "input.csv"), str(folder)],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=dict(os.environ),
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))))
+    except BaseException:
+        _rain_ejtk_stop_r((work, procs))
+        raise
+    return work, procs
+
+
+def _rain_ejtk_stop_r(started):
+    work, procs = started
+    for _, proc in procs:
+        if proc.poll() is None:
+            proc.kill()
+        proc.communicate()
+    work.cleanup()
+
+
+def _rain_ejtk_collect_r(started):
+    """Wait for the R processes. Returns {(plan, series_id): (pVal, phase, peak_shape, period)}, R's version line and
+    the longest time one R process spent in rain() and the CPU time all spent there (s)."""
+    work, procs = started
+    try:
+        reference, version, seconds, cpu = {}, "", 0.0, 0.0
+        for folder, proc in procs:
+            out, err = proc.communicate()
+            if proc.returncode != 0:
+                text = err.strip().splitlines()
+                at = [i for i, line in enumerate(text) if line.startswith("Error")]
+                # R puts a long error message on the line after "Error in ...:"
+                raise RuntimeError(" ".join(line.strip() for line in text[at[-1]:at[-1] + 2]) if at else err.strip()[-500:])
+            lines = out.strip().splitlines()
+            version = lines[-1]
+            timing = lines[-2].split()
+            seconds, cpu = max(seconds, float(timing[1])), cpu + float(timing[5])
+            for r in pd.read_csv(folder / "rain.csv", dtype={"series_id": str}, float_precision="round_trip").itertuples():
+                reference[(r.plan, r.series_id)] = (float(r.pVal), float(r.phase), float(r.peak_shape), float(r.period))
+    finally:
+        _rain_ejtk_stop_r(started)
+    return reference, version, seconds, cpu
+
+
+def _rain_ejtk_rain_one(job):
+    from circadian_workbench import rhythm_detection
+    plan, times, members = job
+    settings = {**RAIN_EJTK_RAIN_SETTINGS, **RAIN_EJTK_RAIN_PLANS[plan]}
+    result = rhythm_detection.rhythmicity(members, times, settings, method="rain")
+    return plan, [(r["label"], r["p_value"], r["phase_hours"], r["rise_fraction"], r["period_hours"])
+                  for r in result["rows"]]
+
+
+def _rain_ejtk_cw(units, workers):
+    jobs, batch = [], {}
+    for plan, s, d, sid, times, values in units:
+        batch.setdefault((plan, s, d, tuple(times)), []).append((sid, values))
+    for (plan, s, d, key), members in batch.items():
+        for k in range(0, len(members), RAIN_EJTK_CW_CHUNK):
+            jobs.append((plan, np.array(key), members[k:k + RAIN_EJTK_CW_CHUNK]))
+    jobs.sort(key=lambda j: -_rain_ejtk_cost((j[0], "", "", "", j[1], np.concatenate([v for _, v in j[2]]))))
+    cw = {}
+    for plan, rows in pool_map(_rain_ejtk_rain_one, jobs, workers):
+        for sid, p, phase, rise, period in rows:
+            cw[(plan, sid)] = (p, phase, rise, period)
+    return cw
+
+
+def _rain_ejtk_rain(units, cw, reference):
+    if reference is None:
+        stored = RESULTS / "rain_ejtk_rain.csv"
+        if not stored.exists():
+            print("no stored results/rain_ejtk_rain.csv: RAIN rows skipped")
+            return None
+        s = read(stored)
+        s["series_id"] = s["series_id"].astype(str)
+        reference = {(r.plan, r.series_id): (r.rain_p, r.rain_phase, r.rain_peak_shape, r.rain_period_hours)
+                     for r in s.itertuples()}
+    rows = []
+    for plan, s, d, sid, times, values in units:
+        cfg = RAIN_EJTK_RAIN_PLANS[plan]
+        p_ref, phase_raw, shape_raw, period_ref = reference[(plan, sid)]
+        deltat, _ = _rain_ejtk_layout(times)
+        # rain's phase is the peak's 1-based sample x deltat and its peak.shape the peak-to-trough time; Workbench
+        # reports the peak on the record's clock and the rise fraction: the same conversion on rain's numbers.
+        phase_ref = float((times.min() + phase_raw - deltat) % period_ref)
+        rise_ref = float(1.0 - shape_raw / period_ref)
+        p_cw, phase_cw, rise_cw, period_cw = cw[(plan, sid)]
+        same = {k: bool(a == b or (np.isnan(a) and np.isnan(b))) for k, a, b in
+                (("p", p_ref, p_cw), ("phase", phase_ref, phase_cw), ("shape", rise_ref, rise_cw),
+                 ("period", period_ref, period_cw))}
+        rows.append({
+            "plan": plan, "method": cfg["rain_method"], "set": s, "design": d, "series_id": sid,
+            "period_delta_hours": cfg["rain_period_delta_hours"],
+            "peak_border_low": cfg["rain_peak_border"][0], "peak_border_high": cfg["rain_peak_border"][1],
+            # every fold position holds the same number of samples: no missing sample and one period (24 h)
+            "equal_groups": bool(not np.isnan(values).any() and cfg["rain_period_delta_hours"] == 0.0),
+            "rain_p": p_ref, "cw_p": p_cw, "rain_phase": phase_raw, "rain_peak_shape": shape_raw,
+            "rain_phase_hours": phase_ref, "cw_phase_hours": phase_cw,
+            "rain_rise_fraction": rise_ref, "cw_rise_fraction": rise_cw,
+            "rain_period_hours": period_ref, "cw_period_hours": period_cw,
+            "p_same": same["p"], "phase_same": same["phase"], "shape_same": same["shape"],
+            "period_same": same["period"], "p_rel_diff": float(_lib_rel([p_ref], [p_cw])[0]),
+            "call_same": bool((p_ref < RAIN_EJTK_ALPHA) == (p_cw < RAIN_EJTK_ALPHA)),
+        })
+    _rain_ejtk_write("rain_ejtk_rain.csv", rows, ("plan", "set", "design", "series_id"))
+    return pd.DataFrame(rows)
+
+
+def _rain_ejtk_rain_report(df):
+    def four(d):
+        return ", ".join(f"{int(d[c].astype(bool).sum())}/{len(d)}" for c in ("p_same", "phase_same", "shape_same",
+                                                                             "period_same"))
+
+    label = 'RAIN rain_rule="rain" vs rain 1.48.0 rain()'
+    outputs = "p, phase, peak shape, period"
+    long_ = df[df.method == "longitudinal"]
+    ind = df[df.method == "independent"]
+    equal, unequal = ind[ind.equal_groups.astype(bool)], ind[~ind.equal_groups.astype(bool)]
+    report(f"{label}, longitudinal, identical: {outputs}", four(long_), RAIN_EJTK_EXPECTED["rain_long"])
+    report(f"{label}, independent, every fold position equally filled, identical: {outputs}", four(equal),
+           RAIN_EJTK_EXPECTED["rain_equal"])
+    report(f"{label}, independent, unequal groups (missing samples or a period window), identical: {outputs}",
+           four(unequal), RAIN_EJTK_EXPECTED["rain_unequal"])
+    report(f"{label}, independent, unequal groups, rhythmic call (p < {RAIN_EJTK_ALPHA:g}) agrees",
+           f"{int(unequal.call_same.astype(bool).sum())}/{len(unequal)}", RAIN_EJTK_EXPECTED["rain_unequal_call"])
+    report(f"{label}, every series and plan, rhythmic call (p < {RAIN_EJTK_ALPHA:g}) agrees",
+           f"{int(df.call_same.astype(bool).sum())}/{len(df)}", RAIN_EJTK_EXPECTED["rain_call"])
+
+
+# --- Entry points -------------------------------------------------------------------------------------------------
+
+def rain_ejtk_comparison(workers: int, rscript: str | None) -> None:
+    """eJTK against the published program's frozen outputs; RAIN against rain() run live in R (in the background
+    while Workbench runs)."""
+    import time
+    inputs = _rain_ejtk_inputs()
+    units = _rain_ejtk_units(inputs)
+    started, clock = None, time.perf_counter()
+    stored = "rain() outputs taken from the stored results/rain_ejtk_rain.csv"
+    if not rscript:
+        print(f"Rscript not found: {stored}")
+    else:
+        try:
+            started = _rain_ejtk_start_r(units, rscript, workers)
+        except OSError as error:
+            print(f"Rscript failed ({error}): {stored}")
+    try:
+        ejtk = _rain_ejtk_ejtk(inputs, workers)
+        cw = _rain_ejtk_cw(units, workers)
+    except BaseException:
+        if started is not None:
+            _rain_ejtk_stop_r(started)
+        raise
+    reference = None
+    if started is not None:
+        try:
+            reference, version, seconds, cpu = _rain_ejtk_collect_r(started)
+            print(f"{version}: rain() on {len(units)} series x plans in {len(started[1])} R processes: {cpu:.0f} s CPU, "
+                  f"longest process {seconds:.0f} s; done {time.perf_counter() - clock:.0f} s after start")
+        except (OSError, RuntimeError) as error:
+            print(f"Rscript failed ({error}): {stored}")
+    _rain_ejtk_ejtk_report(ejtk)
+    rain = _rain_ejtk_rain(units, cw, reference)
+    if rain is not None:
+        _rain_ejtk_rain_report(rain)
+
+
+RAIN_EJTK_PANELS = {
+    "ejtk:period": ("eJTK period", "eJTK program period (h)", "Workbench period (h)", False),
+    "ejtk:phase": ("eJTK phase", "eJTK program phase (h)", "Workbench phase (h)", False),
+    "ejtk:tau": ("eJTK tau", "eJTK program tau", "Workbench tau", False),
+    "ejtk:gamma_p": ("eJTK GammaP", "eJTK program GammaP", "Workbench GammaP", True),
+    "rain:p_independent": ("RAIN p, independent", "rain() p-value", "Workbench p-value", True),
+    "rain:p_longitudinal": ("RAIN p, longitudinal", "rain() p-value", "Workbench p-value", True),
+    "rain:phase": ("RAIN peak time, both methods", "rain() peak (h)", "Workbench peak (h)", False),
+    "note": ("", "", "", False),
+}
+RAIN_EJTK_GRID = (2, 4)
+
+
+def rain_ejtk_figure_table() -> pd.DataFrame:
+    e = read(RESULTS / "rain_ejtk_ejtk.csv")
+    e = e[e.in_program_output.astype(bool) & e.tested_by_workbench.astype(bool)]
+    parts = [_rows("ejtk:period", e.program_period_hours, e.cw_period_hours, e.period_same.astype(bool)),
+             _rows("ejtk:phase", e.program_phase_hours, e.cw_phase_hours, e.phase_same.astype(bool)),
+             _rows("ejtk:tau", e.program_tau, e.cw_tau, e.tau_same.astype(bool)),
+             _rows("ejtk:gamma_p", e.program_gamma_p, e.cw_gamma_p, e.gamma_p_within.astype(bool))]
+    lines = [f"eJTK (frozen program outputs, {len(e)} series):",
+             f"period / phase / tau within {RAIN_EJTK_TOL:g}:",
+             "   " + " / ".join(str(int(e[c].astype(bool).sum())) for c in ("period_same", "phase_same", "tau_same")),
+             f"GammaP within {100 * RAIN_EJTK_TOL_GAMMA_P:g}%: {int(e.gamma_p_within.astype(bool).sum())}",
+             f"Misses: {int((~e.tau_same.astype(bool)).sum())} series whose best templates tie",
+             "(the program's C runtime cosine differs", "in the last bit); GammaP: SciPy's Gamma fit."]
+    path = RESULTS / "rain_ejtk_rain.csv"
+    if path.exists():
+        r = read(path)
+        ind, lon = r[r.method == "independent"], r[r.method == "longitudinal"]
+        eq, uneq = ind[ind.equal_groups.astype(bool)], ind[~ind.equal_groups.astype(bool)]
+        allsame = lambda d: int((d.p_same & d.phase_same & d.shape_same & d.period_same).astype(bool).sum())
+        parts += [_rows("rain:p_independent", ind.rain_p, ind.cw_p, ind.p_same.astype(bool)),
+                  _rows("rain:p_longitudinal", lon.rain_p, lon.cw_p, lon.p_same.astype(bool)),
+                  _rows("rain:phase", r.rain_phase_hours, r.cw_phase_hours, r.phase_same.astype(bool))]
+        lines += ["", "RAIN (rain() live, all four outputs identical):",
+                  f"longitudinal {allsame(lon)}/{len(lon)}",
+                  f"independent, equal groups {allsame(eq)}/{len(eq)}",
+                  f"unequal groups: p {int(uneq.p_same.astype(bool).sum())}/{len(uneq)},",
+                  f"   call at p < {RAIN_EJTK_ALPHA:g} agrees {int(uneq.call_same.astype(bool).sum())}/{len(uneq)}"]
+    parts.append(_note("\n".join(lines)))
+    return pd.concat(parts, ignore_index=True)
+
+
+# ------------------------------------------------------------------------ wavelet: WaveletComp 1.2 and pyBOAT 1.1.1
+# Circadian Workbench's Morlet wavelet (`wavelets.analyze_wavelet`, the `wavelet_spectrum` action) against two
+# references on synthetic records (data/wavelet_series.csv.gz, data/wavelet_plans.csv):
+#   wavelet_rule="waveletcomp"  against WaveletComp 1.2 `analyze.wavelet` (R, GPL-2), run live through Rscript
+#                               (run_wavelet in reference_libraries.R), make.pval = FALSE;
+#   wavelet_rule="pyboat"       against pyBOAT 1.1.1 `WAnalyzer` (Python, GPL-3), imported directly without its GUI.
+# Both references are black boxes: only their exported functions are called.
+# An output agrees when max |Workbench - reference| <= 1e-9 x the reference's largest |value| for that output over the
+# whole analysis (no floor); phases are compared circularly, in radians, against 1e-9 rad, where WaveletComp's
+# amplitude exceeds 1e-6 of its maximum. Discrete outputs (number of periods, edge mask, 0/1 ridge, ridge row) must be
+# equal. The summaries cover every cell; the *_points.csv files keep WAVELET_POINTS evenly spaced values per analysis
+# and quantity for the figure.
+# Needs from run_all.py: DATA, RESULTS, HERE, report, read, pool_map, np, pd, os, subprocess, tempfile, Path, _rows,
+# _note.
+
+WAVELET_TOL = 1e-9
+WAVELET_POINTS = 6  #: plotted values per analysis and quantity (evenly spaced in time or period)
+WAVELET_R_PROCESSES = 4  #: WaveletComp plans are split over at most this many Rscript processes (seeds are per plan)
+WAVELET_WAVELETCOMP_VERSION = "1.2"
+
+# Measured with Circadian Workbench 0.21.2 (2026-12-15); report() compares against these.
+WAVELET_EXPECTED = {
+    "waveletcomp_all": "113/113",
+    "waveletcomp_worst": "1.7e-12 scaled, 5.1e-10 rad",
+    "waveletcomp_refused": "60/60",
+    "pyboat_all": "233/233",
+    "pyboat_worst": "8.7e-14 scaled, 1e-13 rad",
+}
+
+#: Per-analysis outputs. Scaled float outputs (max difference / reference's largest magnitude), angles in radians, and
+#: counts of cells or samples that differ. "exact" = every one within WAVELET_TOL or zero.
+_WAVELET_WC_SCALED = ("period_grid", "power", "amplitude", "average_power", "edge_period", "ridge_period",
+                      "ridge_amplitude")
+_WAVELET_WC_ANGLES = ("phase_radians", "ridge_phase_radians")
+_WAVELET_WC_COUNTS = ("periods_differing", "edge_mask_cells_differing", "ridge_cells_differing",
+                      "ridge_row_samples_differing")
+_WAVELET_PB_SCALED = ("period_grid", "gap_fill", "transform", "power", "average_power", "edge_period", "ridge_period",
+                      "ridge_power", "ridge_amplitude")
+_WAVELET_PB_ANGLES = ("ridge_phase_radians",)
+
+WAVELET_PANELS = {
+    "waveletcomp:ridge_period_h": ("Ridge period vs WaveletComp", "WaveletComp (h)", "Workbench (h)", True),
+    "waveletcomp:ridge_amplitude": ("Ridge amplitude vs WaveletComp", "WaveletComp (its Ampl)", "Workbench", False),
+    "waveletcomp:average_power": ("Time-averaged power vs WaveletComp", "WaveletComp", "Workbench", True),
+    "note": ("", "", "", False),
+    "pyboat:ridge_period_h": ("Ridge period vs pyBOAT", "pyBOAT (h)", "Workbench (h)", True),
+    "pyboat:ridge_power": ("Ridge power vs pyBOAT", "pyBOAT", "Workbench", True),
+    "pyboat:ridge_amplitude": ("Ridge amplitude vs pyBOAT", "pyBOAT (signal units)", "Workbench", True),
+}
+WAVELET_GRID = (2, 4)
+#: For draw(): SUPTITLES["wavelet"] and CAPTIONS["wavelet"].
+WAVELET_SUPTITLE = lambda t: ('Morlet wavelet: wavelet_rule="waveletcomp" reproduces WaveletComp 1.2 and '
+                              'wavelet_rule="pyboat" reproduces pyBOAT 1.1.1')
+WAVELET_CAPTION = ("Top: ridge (per-time power maximum on the ridge, inside the edge mask) and time-averaged power per period."
+                   "\nBottom: pyBOAT's maximum ridge. Identical = within 1e-9 of the reference's largest value in that analysis.")
+
+
+def _wavelet_fmt(value):
+    if value is None:
+        return ""
+    if isinstance(value, (bool, np.bool_)):
+        return "true" if value else "false"
+    if isinstance(value, (int, np.integer)):
+        return str(int(value))
+    if isinstance(value, (float, np.floating)):
+        return "" if np.isnan(value) else repr(float(value))
+    return str(value)
+
+
+def _wavelet_write(name, rows, columns):
+    lines = [",".join(columns)] + [",".join(_wavelet_fmt(row.get(c)) for c in columns) for row in rows]
+    RESULTS.mkdir(parents=True, exist_ok=True)
+    (RESULTS / name).write_bytes(("\n".join(lines) + "\n").encode("ascii"))
+
+
+def _wavelet_inputs():
+    plans = read(DATA / "wavelet_plans.csv").to_dict("records")
+    frame = pd.read_csv(DATA / "wavelet_series.csv.gz", float_precision="round_trip")
+    series = {k: g.sort_values("index")["value"].to_numpy(float) for k, g in frame.groupby("series", sort=True)}
+    return plans, series
+
+
+def _wavelet_bound(value):
+    return None if value is None or not np.isfinite(value) else float(value)
+
+
+def _wavelet_scaled(cw, ref):
+    """max |cw - ref| / max |ref| (complex allowed); inf when shapes or the missing-value pattern differ."""
+    cw, ref = np.asarray(cw), np.asarray(ref)
+    if cw.shape != ref.shape:
+        return np.inf
+    fin = np.isfinite(ref)
+    if (fin != np.isfinite(cw)).any():
+        return np.inf
+    if not fin.any():
+        return 0.0
+    diff = float(np.max(np.abs(cw[fin] - ref[fin])))
+    scale = float(np.max(np.abs(ref[fin])))
+    return diff / scale if scale > 0 else (0.0 if diff == 0 else np.inf)
+
+
+def _wavelet_angle(cw, ref, where=None):
+    d = np.abs(np.angle(np.exp(1j * (np.asarray(cw, float) - np.asarray(ref, float)))))
+    d = d[where] if where is not None else d.ravel()
+    return float(np.max(d)) if d.size else 0.0
+
+
+def _wavelet_pick(count, k=WAVELET_POINTS):
+    """k evenly spaced positions out of count (all of them when count <= k)."""
+    return np.unique(np.round(np.linspace(0, count - 1, min(k, count))).astype(int)) if count else np.zeros(0, int)
+
+
+def _wavelet_points(rows, quantity, plan, at, ref, cw, scale):
+    for a, r, c in zip(at, ref, cw):
+        same = (np.isnan(r) and np.isnan(c)) or abs(c - r) <= WAVELET_TOL * scale
+        rows.append({"quantity": quantity, "plan": plan["plan"], "at": float(a),
+                     "reference": float(r), "workbench": float(c), "exact": bool(same)})
+
+
+def _wavelet_ridge_rows(power, ridge, valid):
+    """Period over time, one rule for both: per-time argmax of power, kept where that cell is on the 0/1 ridge and inside
+    the edge mask (the Workbench's ridge_period_hours rule without p-values)."""
+    best = np.argmax(np.nan_to_num(power, nan=-np.inf), axis=0)
+    cols = np.arange(power.shape[1])
+    return best, ridge[best, cols].astype(bool) & valid[best, cols]
+
+
+def _wavelet_exact(row, scaled, angles, counts):
+    values = [row.get(k) for k in scaled + angles]
+    return (all(v is None or (np.isfinite(v) and v <= WAVELET_TOL) for v in values)
+            and all(row.get(k) == 0 for k in counts))
+
+
+def _wavelet_waveletcomp_one(job):
+    """One plan: Workbench (wavelet_rule="waveletcomp") against the WaveletComp binaries in folder."""
+    from circadian_workbench import wavelets
+    plan, x, folder, meta = job
+    row = {k: plan[k] for k in ("set", "plan", "series", "samples", "interval_hours")}
+    row["waveletcomp_status"] = meta["status"]
+    if meta["status"] != "ok":
+        row["waveletcomp_message"] = meta["message"]
+        return row, []
+    nr, nc, dt = int(meta["rows"]), int(meta["columns"]), float(plan["interval_hours"])
+
+    def get(field, matrix=True, dtype="<f8"):
+        a = np.fromfile(Path(folder) / f"{plan['plan']}__{field}.bin", dtype=dtype)
+        return a.reshape((nr, nc), order="F") if matrix else a
+
+    row["periods"] = nr
+    row["exact"] = False
+    try:
+        cw = wavelets.analyze_wavelet(x, np.arange(x.size) * dt, period_min_hours=_wavelet_bound(plan["lower_hours"]),
+                                      period_max_hours=_wavelet_bound(plan["upper_hours"]), dj=float(plan["dj"]),
+                                      loess_span=0.0, n_sim=0, wavelet_rule="waveletcomp")
+    except Exception as error:  # noqa: BLE001 - a refusal is an outcome, scored as a miss
+        row["workbench_error"] = " ".join(str(error).replace(",", ";").split())[:200]
+        return row, []
+    periods = get("Period", matrix=False)
+    row["periods_differing"] = abs(int(cw["periods_hours"].size) - nr)
+    if row["periods_differing"]:
+        return row, []
+    power_ref, amp_ref, phase_ref = get("Power"), get("Ampl"), get("Phase")
+    ridge_ref = get("Ridge", dtype="i1").astype(bool)
+    coi_ref = 2 ** get("coi.2", matrix=False)[2:nc + 2]  # the edge polygon: per-sample values follow two border entries
+    mask_ref = periods[:, None] <= coi_ref[None, :]
+    row["period_grid"] = _wavelet_scaled(cw["periods_hours"], periods)
+    row["power"] = _wavelet_scaled(cw["power"], power_ref)
+    row["amplitude"] = _wavelet_scaled(cw["amplitude"], amp_ref)
+    row["phase_radians"] = _wavelet_angle(cw["phase_radians"], phase_ref, amp_ref > 1e-6 * np.max(amp_ref))
+    row["average_power"] = _wavelet_scaled(cw["power_average"], get("Power.avg", matrix=False))
+    row["edge_period"] = _wavelet_scaled(cw["coi_hours"], coi_ref)
+    row["edge_mask_cells_differing"] = int((mask_ref != cw["valid_mask"]).sum())
+    row["ridge_cells_differing"] = int((ridge_ref != cw["ridge"]).sum())
+    best_ref, keep_ref = _wavelet_ridge_rows(power_ref, ridge_ref, mask_ref)
+    best_cw, keep_cw = _wavelet_ridge_rows(cw["power"], cw["ridge"], cw["valid_mask"])
+    row["ridge_row_samples_differing"] = int(((best_ref != best_cw) | (keep_ref != keep_cw)).sum())
+    cols = np.arange(nc)
+    period_ref = np.where(keep_ref, periods[best_ref], np.nan)
+    period_cw = cw["ridge_period_hours"]
+    row["ridge_period"] = _wavelet_scaled(period_cw, period_ref)
+    ampl_ref = np.where(keep_ref, amp_ref[best_ref, cols], np.nan)
+    ampl_cw = np.where(keep_cw, cw["amplitude"][best_cw, cols], np.nan)
+    row["ridge_amplitude"] = _wavelet_scaled(ampl_cw, ampl_ref)
+    both = keep_ref & keep_cw
+    row["ridge_phase_radians"] = _wavelet_angle(cw["phase_radians"][best_cw, cols], phase_ref[best_ref, cols], both)
+    row["exact"] = _wavelet_exact(row, _WAVELET_WC_SCALED, _WAVELET_WC_ANGLES, _WAVELET_WC_COUNTS)
+    points = []
+    times = np.flatnonzero(keep_ref | keep_cw)
+    t = times[_wavelet_pick(times.size)]
+    hours = t * dt
+    _wavelet_points(points, "ridge_period_h", plan, hours, period_ref[t], period_cw[t], np.nanmax(period_ref, initial=0))
+    _wavelet_points(points, "ridge_amplitude", plan, hours, ampl_ref[t], ampl_cw[t], np.nanmax(ampl_ref, initial=0))
+    k = _wavelet_pick(nr)
+    avg_ref = get("Power.avg", matrix=False)
+    _wavelet_points(points, "average_power", plan, periods[k], avg_ref[k], cw["power_average"][k], np.max(np.abs(avg_ref)))
+    return row, points
+
+
+def _wavelet_pyboat_one(job):
+    """One plan: Workbench (wavelet_rule="pyboat") against pyBOAT's WAnalyzer, the route pyBOAT's users take."""
+    import pyboat
+    from pyboat import core
+    from circadian_workbench import wavelets
+    plan, x = job
+    dt = float(plan["interval_hours"])
+    row = {k: plan[k] for k in ("set", "plan", "series", "samples", "interval_hours")}
+    lower = _wavelet_bound(plan["lower_hours"]) or 2 * dt
+    upper = _wavelet_bound(plan["upper_hours"]) or np.floor(x.size / 3) * dt
+    count = int(np.floor(np.log2(upper / lower) / float(plan["dj"]))) + 1
+    periods = lower * 2 ** (np.arange(count) * float(plan["dj"]))  # WaveletComp's grid; WAnalyzer re-spaces it evenly
+    gaps = ~np.isfinite(x)
+    row["missing_samples"] = int(gaps.sum())
+    filled = core.interpolate_NaNs(x) if gaps.any() else x  # pyBOAT's documented route for missing samples
+    wa = pyboat.WAnalyzer(periods, dt, time_unit_label="h")
+    power_ref, transform_ref = wa.compute_spectrum(filled, do_plot=False)
+    ridge = wa.get_maxRidge(power_thresh=0)
+    average_ref = np.asarray(wa.get_averaged_spectrum(), float)
+    edge_ref = np.asarray(core.get_COI_branches(np.arange(x.size) * dt)[0], float)
+    grid_ref = np.asarray(wa.periods, float)
+    row["periods"] = int(grid_ref.size)
+    row["exact"] = False
+    try:
+        cw = wavelets.analyze_wavelet(x, np.arange(x.size) * dt, period_min_hours=float(periods[0]),
+                                      period_max_hours=float(periods[-1]), wavelet_rule="pyboat",
+                                      period_count=int(periods.size), n_sim=0)
+    except Exception as error:  # noqa: BLE001 - a refusal is an outcome, scored as a miss
+        row["workbench_error"] = " ".join(str(error).replace(",", ";").split())[:200]
+        return row, []
+    row["period_grid"] = _wavelet_scaled(cw["periods_hours"], grid_ref)
+    row["gap_fill"] = _wavelet_scaled(cw["processed_values"], filled) if gaps.any() else None
+    row["transform"] = _wavelet_scaled(cw["wave_real"] + 1j * cw["wave_imag"], transform_ref)
+    row["power"] = _wavelet_scaled(cw["power"], power_ref)
+    row["average_power"] = _wavelet_scaled(cw["power_average"], average_ref)
+    row["edge_period"] = _wavelet_scaled(cw["coi_hours"], edge_ref)
+    ref = {k: ridge[k].to_numpy(float) for k in ("periods", "power", "amplitude", "phase")}
+    period_cw = cw["periods_hours"][cw["ridge_index"]]
+    row["ridge_period"] = _wavelet_scaled(period_cw, ref["periods"])
+    row["ridge_power"] = _wavelet_scaled(cw["ridge_power"], ref["power"])
+    row["ridge_amplitude"] = _wavelet_scaled(cw["ridge_amplitude"], ref["amplitude"])
+    row["ridge_phase_radians"] = (_wavelet_angle(cw["ridge_phase_radians"], ref["phase"])
+                                  if cw["ridge_phase_radians"].shape == ref["phase"].shape else np.inf)
+    row["exact"] = _wavelet_exact(row, _WAVELET_PB_SCALED, _WAVELET_PB_ANGLES, ())
+    points = []
+    if period_cw.shape == ref["periods"].shape:
+        t = _wavelet_pick(x.size)
+        for quantity, key, ours in (("ridge_period_h", "periods", period_cw), ("ridge_power", "power", cw["ridge_power"]),
+                                    ("ridge_amplitude", "amplitude", cw["ridge_amplitude"])):
+            _wavelet_points(points, quantity, plan, t * dt, ref[key][t], ours[t], np.max(np.abs(ref[key])))
+    return row, points
+
+
+def _wavelet_run_r(plans, series, rscript, workers, work):
+    """WaveletComp on every plan marked for it, split over a few Rscript processes; returns plan -> (meta, folder)."""
+    groups = [plans[i::max(1, min(workers, WAVELET_R_PROCESSES))] for i in range(max(1, min(workers, WAVELET_R_PROCESSES)))]
+    procs = []
+    for g, group in enumerate(groups):
+        folder = work / f"r{g}"
+        folder.mkdir()
+        lines = ["plan,interval_hours,dj,lower_hours,upper_hours,value"]
+        for p in group:
+            head = ",".join([p["plan"], repr(float(p["interval_hours"])), repr(float(p["dj"]))] +
+                            ["" if _wavelet_bound(p[k]) is None else repr(float(p[k])) for k in ("lower_hours", "upper_hours")])
+            lines.extend(f"{head},{'' if not np.isfinite(v) else repr(v)}" for v in series[p["series"]].tolist())
+        (folder / "input.csv").write_bytes(("\n".join(lines) + "\n").encode("ascii"))
+        procs.append((folder, subprocess.Popen(
+            [str(rscript), str(HERE / "reference_libraries.R"), "wavelet", str(folder / "input.csv"), str(folder)],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=dict(os.environ),
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))))
+    finished = [(folder, proc, *proc.communicate()) for folder, proc in procs]  # wait for all before any raise
+    found, version = {}, ""
+    for folder, proc, out, err in finished:
+        if proc.returncode != 0:
+            errors = [line for line in err.splitlines() if line.startswith("Error")]
+            raise RuntimeError(errors[-1] if errors else err.strip()[-500:])
+        version = out.strip().splitlines()[-1]
+        meta = pd.read_csv(folder / "wavelet_meta.csv", dtype=str, keep_default_na=False)
+        for m in meta.to_dict("records"):
+            found[m["plan"]] = (m, str(folder))
+    return found, version
+
+
+def _wavelet_report_waveletcomp(label):
+    table = read(RESULTS / "wavelet_waveletcomp.csv")
+    ok = table[table.waveletcomp_status == "ok"]
+    refused = table[table.waveletcomp_status != "ok"]
+    gapped = table[table.set.isin(["gaps", "heldout_gaps"])]
+    exact = ok.exact.astype(str).str.lower().eq("true")
+    report(f"{label}, analyses with every output within {WAVELET_TOL:g} (grid, power, amplitude, phase, time-averaged "
+           "power, edge, ridge)", f"{int(exact.sum())}/{len(ok)}", WAVELET_EXPECTED["waveletcomp_all"])
+    scaled = ok[list(_WAVELET_WC_SCALED)].to_numpy(float)
+    angles = ok[list(_WAVELET_WC_ANGLES)].to_numpy(float)
+    report(f"{label}, largest difference", f"{np.nanmax(scaled):.2g} scaled, {np.nanmax(angles):.2g} rad",
+           WAVELET_EXPECTED["waveletcomp_worst"])
+    report(f"{label}, records with missing samples refused by WaveletComp",
+           f"{int(refused.set.isin(['gaps', 'heldout_gaps']).sum())}/{len(gapped)}", WAVELET_EXPECTED["waveletcomp_refused"])
+
+
+def _wavelet_report_pyboat(label):
+    table = read(RESULTS / "wavelet_pyboat.csv")
+    exact = table.exact.astype(str).str.lower().eq("true")
+    report(f"{label}, analyses with every output within {WAVELET_TOL:g} (grid, gap fill, transform, power, "
+           "time-averaged power, edge, ridge)", f"{int(exact.sum())}/{len(table)}", WAVELET_EXPECTED["pyboat_all"])
+    scaled = table[list(_WAVELET_PB_SCALED)].to_numpy(float)
+    angles = table[list(_WAVELET_PB_ANGLES)].to_numpy(float)
+    report(f"{label}, largest difference", f"{np.nanmax(scaled):.2g} scaled, {np.nanmax(angles):.2g} rad",
+           WAVELET_EXPECTED["pyboat_worst"])
+
+
+def wavelet_comparison(workers: int, rscript: str | None) -> None:
+    """Workbench's Morlet wavelet against WaveletComp 1.2 (R) and pyBOAT 1.1.1 (Python)."""
+    from importlib import metadata
+    RESULTS.mkdir(parents=True, exist_ok=True)
+    plans, series = _wavelet_inputs()
+    head = ["set", "plan", "series", "samples", "interval_hours", "periods"]
+    point_columns = ["quantity", "plan", "at", "reference", "workbench", "exact"]
+
+    try:
+        pb_version = metadata.version("pyboat")
+        import pyboat  # noqa: F401 - only to fail early when it is missing
+    except (metadata.PackageNotFoundError, ImportError) as error:
+        pb_version = None
+        print(f"pyBOAT not available ({error}): pyBOAT rows kept as stored")
+    if pb_version:
+        jobs = [(p, series[p["series"]]) for p in plans if p["pyboat"]]
+        done = pool_map(_wavelet_pyboat_one, jobs, workers)
+        _wavelet_write("wavelet_pyboat.csv", [r for r, _ in done],
+                       head + ["missing_samples", "workbench_error"] + list(_WAVELET_PB_SCALED) + list(_WAVELET_PB_ANGLES)
+                       + ["exact"])
+        _wavelet_write("wavelet_pyboat_points.csv", [q for _, pts in done for q in pts], point_columns)
+    if (RESULTS / "wavelet_pyboat.csv").exists():
+        _wavelet_report_pyboat(f"Wavelet (wavelet_rule=\"pyboat\") vs pyBOAT {pb_version or '1.1.1'} WAnalyzer")
+
+    wc_plans = [p for p in plans if p["waveletcomp"]]
+    reference = None
+    if not rscript:
+        print("Rscript not found: WaveletComp rows kept as stored")
+    else:
+        try:
+            with tempfile.TemporaryDirectory(prefix="cw_wavelet_r_") as work:
+                found, version = _wavelet_run_r(wc_plans, series, rscript, workers, Path(work))
+                jobs = [(p, series[p["series"]], found[p["plan"]][1], found[p["plan"]][0]) for p in wc_plans]
+                reference = pool_map(_wavelet_waveletcomp_one, jobs, workers)
+        except (OSError, RuntimeError, KeyError) as error:
+            print(f"Rscript failed ({error}): WaveletComp rows kept as stored")
+    if reference is not None:
+        print(version)
+        _wavelet_write("wavelet_waveletcomp.csv", [r for r, _ in reference],
+                       head + ["waveletcomp_status", "waveletcomp_message", "workbench_error"] + list(_WAVELET_WC_SCALED)
+                       + list(_WAVELET_WC_ANGLES) + list(_WAVELET_WC_COUNTS) + ["exact"])
+        _wavelet_write("wavelet_waveletcomp_points.csv", [q for _, pts in reference for q in pts], point_columns)
+    if (RESULTS / "wavelet_waveletcomp.csv").exists():
+        _wavelet_report_waveletcomp(f"Wavelet (wavelet_rule=\"waveletcomp\") vs WaveletComp {WAVELET_WAVELETCOMP_VERSION} "
+                                    "analyze.wavelet")
+
+
+def wavelet_figure_table() -> pd.DataFrame:
+    parts = []
+    texts = []
+    for ref, name in (("waveletcomp", "WaveletComp 1.2"), ("pyboat", "pyBOAT 1.1.1")):
+        pts = read(RESULTS / f"wavelet_{ref}_points.csv")
+        pts["exact"] = pts.exact.astype(str).str.lower().eq("true")
+        for quantity, d in pts.groupby("quantity", sort=True):
+            parts.append(_rows(f"{ref}:{quantity}", d.reference, d.workbench, d.exact.to_numpy(bool), plan=d.plan.to_numpy()))
+        table = read(RESULTS / f"wavelet_{ref}.csv")
+        if ref == "waveletcomp":
+            refused = int((table.waveletcomp_status != "ok").sum())
+            table = table[table.waveletcomp_status == "ok"]
+        exact = table.exact.astype(str).str.lower().eq("true")
+        texts.append(f"{name}: every output within 1e-9\non {int(exact.sum())}/{len(table)} analyses"
+                     + (f"\n(refuses {refused} records with gaps)" if ref == "waveletcomp" else ""))
+    parts.append(_note("\n\n".join(texts) + "\n\nWithin 1e-9 = max difference\n<= 1e-9 x the reference's largest\n"
+                       f"value, over every cell.\nPlotted: {WAVELET_POINTS} evenly spaced values\nper analysis and quantity."))
+    return pd.concat(parts, ignore_index=True)
+
+
+# ------------------------------------------------------------------------- near-24 h period accuracy (known truth)
+#
+# Tackenberg & Hughey (2021, PLOS Comput Biol 17:e1008567) showed that the standard chi-square periodogram pulls
+# true periods just above 24 h down towards 24 h. This row measures every Workbench period method on synthetic
+# cosines of known period 23.5-25.0 h (0.1 h steps; 6, 8 and 10 days; 6- and 30-minute sampling; noise SD 30% of the
+# amplitude; seeds 0-2), as listed in DATA/near_24h_plans.csv. Each record is generated here from its plan row
+# (mesor 10, amplitude 1, peak at hour 0, numpy default_rng(seed) normal noise), so no series file is shipped.
+# Search band 18-30 h; bin_minutes = the record's own sampling step.
+
+NEAR24_METHODS = (("lomb", "lomb", {}), ("chi_square", "chi_square", {}),
+                  ("chi_square_workbench", "chi_square", {"chi_square_period_rule": "workbench"}),
+                  ("f", "f", {}), ("mesa", "mesa", {}), ("fft_nlls", "fft_nlls", {}))
+NEAR24_LABELS = {"lomb": "Lomb-Scargle", "chi_square": "Chi-square, zeitgebr rule",
+                 "chi_square_workbench": "Chi-square, workbench rule", "f": "F periodogram", "mesa": "MESA",
+                 "fft_nlls": "FFT-NLLS"}
+# Measured with Circadian Workbench 0.21.2 (2026-12-15): mean error (h) at true 24.1-24.5 h, 6 d / 8 d / 10 d.
+NEAR24_EXPECTED = {"lomb": "+0.010 / +0.017 / +0.005", "chi_square": "-0.020 / -0.047 / -0.073",
+                   "chi_square_workbench": "-0.450 / -0.433 / -0.257", "f": "-0.018 / +0.017 / +0.007",
+                   "mesa": "+0.029 / +0.023 / +0.012", "fft_nlls": "+0.017 / +0.023 / +0.011"}
+
+
+def _near24_record(days, sample_minutes, period, seed, noise_percent):
+    from circadian_workbench.models import Recording
+    count = int(round(days * 24.0 * 60.0 / sample_minutes))
+    stamps = pd.date_range(pd.Timestamp("2026-01-01"), periods=count, freq=f"{int(round(sample_minutes))}min")
+    hours = np.arange(count, dtype=float) * sample_minutes / 60.0
+    values = 10.0 + np.cos(2.0 * np.pi * hours / period)
+    values = values + np.random.default_rng(seed).normal(0.0, noise_percent / 100.0, count)
+    return Recording(f"synthetic cosine {period:g} h", pd.DataFrame({"timestamp": stamps, "activity": values}),
+                     float(sample_minutes), "synthetic_test", "period-methods-fixture")
+
+
+def _near24_one(plan):
+    from circadian_workbench import analysis, period_methods
+    warnings.filterwarnings("ignore")
+    rec = _near24_record(plan["days"], plan["sample_minutes"], plan["true_period_h"], plan["seed"],
+                         plan["noise_percent"])
+    out = []
+    for name, method, extra in NEAR24_METHODS:
+        cfg = analysis.normalized_config({"bin_minutes": int(round(rec.sample_interval_minutes)),
+                                          "period_min_hours": 18, "period_max_hours": 30, **extra})
+        try:
+            est = period_methods.estimate_period(analysis.select_frame(rec, cfg), cfg, method).period_hours
+        except Exception:  # noqa: BLE001 - a method that finds no period scores as missing
+            est = None
+        out.append({**plan, "method": name, "period_h": est})
+    return out
+
+
+def _near24_summary(df):
+    near = df[(df.true_period_h >= 24.05) & (df.true_period_h <= 24.55)]
+    return near.groupby(["method", "days"]).error_h.mean().unstack()
+
+
+def near_24h(workers: int) -> pd.DataFrame:
+    plans = read(DATA / "near_24h_plans.csv").to_dict("records")
+    plans.sort(key=lambda p: (-p["days"] * 60 / p["sample_minutes"], p["record"]))
+    df = pd.DataFrame([row for rows in pool_map(_near24_one, plans, workers) for row in rows])
+    df["error_h"] = df.period_h - df.true_period_h
+    order = {name: i for i, (name, _, _) in enumerate(NEAR24_METHODS)}
+    df = df.assign(_m=df.method.map(order)).sort_values(["record", "_m"]).drop(columns="_m").reset_index(drop=True)
+    df = save(df, "near_24h_periods.csv", keep_real=False)
+    table = _near24_summary(df)
+    for name, _, _ in NEAR24_METHODS:
+        report(f"Near-24 h known truth, {NEAR24_LABELS[name]}: mean period error (h) at true 24.1-24.5 h, 6 / 8 / 10 days",
+               " / ".join(f"{table.loc[name, d]:+.3f}" for d in (6, 8, 10)), NEAR24_EXPECTED.get(name, "?"))
+    return df
+
+
+def near_24h_figure_table() -> pd.DataFrame:
+    df = read(RESULTS / "near_24h_periods.csv")
+    parts = [_rows(name, df.true_period_h[df.method == name], df.period_h[df.method == name])
+             for name, _, _ in NEAR24_METHODS]
+    table = _near24_summary(df)
+    lines = [f"{NEAR24_LABELS[n]}:\n  " + " / ".join(f"{table.loc[n, d]:+.3f}" for d in (6, 8, 10))
+             for n, _, _ in NEAR24_METHODS]
+    parts.append(_note("Mean error (h) at true 24.1-24.5 h,\n6 / 8 / 10-day records:\n" + "\n".join(lines)
+                       + f"\n\n{df.record.nunique()} records: 16 periods x 3 lengths\nx 2 sampling steps x 3 seeds"))
+    return pd.concat(parts, ignore_index=True)
+
+
+NEAR24_PANELS = {name: (NEAR24_LABELS[name], "True period (h)", "Estimated period (h)", False)
+                 for name, _, _ in NEAR24_METHODS}
+NEAR24_PANELS["note"] = ("", "", "", False)
+NEAR24_GRID = (2, 4)
 
 
 # ------------------------------------------------------------------------------------------------ figures
@@ -1031,6 +2677,12 @@ PANELS = {
 }
 GRID = {"fft_nlls_vs_biodare2": (2, 4), "period_methods_vs_biodare2": (2, 4), "detrend_vs_biodare2": (2, 2),
         "known_truth": (4, 3), "libraries": (2, 4)}
+#: The rows matched in 0.21 (their code sits above): panels and grids registered with the rest.
+MATCHED = {"circacompare": "CIRCACOMPARE", "nonparametric": "NONPARAMETRIC", "rain_ejtk": "RAIN_EJTK",
+           "wavelet": "WAVELET", "near_24h": "NEAR24"}
+for _slug, _prefix in MATCHED.items():
+    PANELS[_slug] = globals()[f"{_prefix}_PANELS"]
+    GRID[_slug] = globals()[f"{_prefix}_GRID"]
 
 
 def _rows(panel, x, y, exact=None, **extra):
@@ -1139,6 +2791,11 @@ def figure_tables() -> dict[str, pd.DataFrame]:
               + "\n\nDefault rule: rhythmic call\n(p < 0.05) agrees "
               + frac((jtk.cw_p_value < 0.05) == (jtk.metacycle_p_value < 0.05))),
     ], ignore_index=True)
+    out["circacompare"] = circacompare_figure_table()
+    out["nonparametric"] = nonparametric_figure_table()
+    out["rain_ejtk"] = rain_ejtk_figure_table()
+    out["wavelet"] = wavelet_figure_table()
+    out["near_24h"] = near_24h_figure_table()
     return out
 
 
@@ -1239,6 +2896,14 @@ SUPTITLES = {
         "settings;\nthe default detrend end points are closer to truth than BioDare2's own",
     "libraries": lambda t: "Other libraries: astropy, memspectrum, statsmodels, CosinorPy and MetaCycle (with "
         'jtk_rule="metacycle") agree;\nzeitgebr and Workbench\'s default JTK differ where they make other choices',
+    "circacompare": CIRCACOMPARE_SUPTITLE,
+    "nonparametric": lambda t: 'Nonparametric measures: nonparametric_rule="pyactigraphy" and "nparact" give '
+        "pyActigraphy's and nparACT's IS, IV, RA, L5 and M10",
+    "rain_ejtk": lambda t: "RAIN and eJTK: identical to rain() and to the eJTK program except where the reference "
+        "breaks a tie\nor picks its null by an unpublished rule",
+    "wavelet": WAVELET_SUPTITLE,
+    "near_24h": lambda t: "Near 24 h, against known truth: the default period (Lomb-Scargle), zeitgebr chi-square, "
+        "F, MESA and FFT-NLLS\nstay within 0.08 h at true 24.1-24.5 h; the workbench chi-square rule reads short",
 }
 CAPTIONS = {
     "fft_nlls_vs_biodare2": "One dot per fitted component. Identical = equal to BioDare2's export after its rounding.",
@@ -1249,6 +2914,17 @@ CAPTIONS = {
     "known_truth": "One dot per synthetic record (top rows) or per sample in the first and last 12 h (bottom rows).",
     "libraries": "One dot per synthetic trace. Identical = within the declared relative tolerance (1e-9);\n"
                  'for jtk_rule="metacycle", equal to 15 significant digits, as meta2d exports.',
+    "circacompare": CIRCACOMPARE_CAPTION,
+    "nonparametric": "One dot per record and output. pyActigraphy: identical = within 1e-12 relative (start times "
+                     "1e-9 h).\nnparACT: identical = Workbench rounded to two decimals as R rounds equals nparACT's "
+                     "printed value (start times to the second).",
+    "rain_ejtk": "One dot per series and setting. eJTK: identical = within 1e-12 (GammaP: within 0.5%), against the "
+                 "program's frozen outputs.\nRAIN: identical = bit for bit against rain() run live; red points in the "
+                 "independent panel are series with unequal groups (missing samples or a period window).",
+    "wavelet": WAVELET_CAPTION,
+    "near_24h": "One dot per synthetic cosine (true period 23.5-25.0 h in 0.1 h steps; 6, 8 and 10 days; 6- and "
+                "30-minute sampling;\nnoise SD 30% of the amplitude; 3 seeds). Search band 18-30 h. Dashed line: "
+                "estimate = truth.",
 }
 
 
@@ -1328,7 +3004,12 @@ def main() -> None:
     period_methods(a.workers)
     det = detrend(a.workers)
     known_truth(a.workers, det)
-    library_comparisons()
+    rscript = library_comparisons()
+    circacompare_comparison(a.workers, rscript)
+    nonparametric_comparison(a.workers, rscript)
+    rain_ejtk_comparison(a.workers, rscript)
+    wavelet_comparison(a.workers, rscript)
+    near_24h(a.workers)
     figures()
     print("\n" + "\n".join(LINES))
 
