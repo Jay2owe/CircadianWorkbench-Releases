@@ -380,10 +380,10 @@ def detrend(workers: int) -> pd.DataFrame:
     save(pd.DataFrame([r for _, pts in done for r in pts]), "detrend_vs_biodare2_points.csv", keep_real=True)
     for s in ("real", "synthetic"):
         d = df[df.set == s]
-        for name, label, expected in (("baseline", "baseline", "1.4"), ("amp_baseline", "amp&baseline", "4.1")):
+        for name, label, expected in (("baseline", "baseline", "1.3"), ("amp_baseline", "amp&baseline", "3.5")):
             med = d[f"{name}_max_diff_pct_range"].median()
             report(f"Detrend {label} vs BioDare2, {s}, median largest difference (% of range)",
-                   f"{med:.1f}", expected if s == "real" else {"baseline": "1.4", "amp_baseline": "2.6"}[name])
+                   f"{med:.1f}", expected if s == "real" else {"baseline": "0.8", "amp_baseline": "2.1"}[name])
             col = f"{name}_given_biodare2_end_points_within_1e-6"
             report(f"Detrend {label} vs BioDare2, {s}, given BioDare2's own end points, within 1e-6",
                    frac(d[col]), {("real", "baseline"): "186/186", ("real", "amp_baseline"): "184/186",
@@ -427,8 +427,8 @@ def known_truth(workers: int, detrend_df: pd.DataFrame) -> pd.DataFrame:
            " / ".join(f"{100 * df[f'lomb_{r}_amplitude_error'].median():.1f}" for r in ("paired", "biodare")),
            "29.5 / 86.6")
     t = detrend_df[detrend_df.trace.str.startswith("truth60")]
-    for name, label, rmse, closer in (("baseline", "baseline", "0.104 / 0.103 / 0.118", "42/60"),
-                                      ("amp_baseline", "amp&baseline", "0.111 / 0.125 / 0.149", "37/60")):
+    for name, label, rmse, closer in (("baseline", "baseline", "0.104 / 0.114 / 0.118", "42/60"),
+                                      ("amp_baseline", "amp&baseline", "0.111 / 0.145 / 0.149", "37/60")):
         cols = [f"{name}_end_rmse_{k}" for k in ("workbench_default", "workbench_biodare2_preset", "biodare2")]
         report(f"Known truth, detrend {label}, median RMSE in the first/last 12 h: default / preset / BioDare2",
                " / ".join(f"{t[c].median():.3f}" for c in cols), rmse)
@@ -472,7 +472,7 @@ LIB_JTK_PHASE_STEP_HOURS = 1.0  # jtk_phase_step_hours: MetaCycle's half-interva
 LIB_JTK_INTERVAL_HOURS = 2.0    # JTK input: the samples every 2 h ...
 LIB_JTK_SPAN_HOURS = 48.0       # ... over 0-46 h of each complete even trace (24 points, the omics design JTK is for)
 
-# Measured with Circadian Workbench 0.19.2 (2026-12-13); report() compares against these.
+# Measured with Circadian Workbench 0.20.3 (2026-12-15); report() compares against these.
 LIB_EXPECTED = {
     "lomb_power": "9881/9881",
     "lomb_best": "41/41",
@@ -1012,10 +1012,10 @@ PANELS = {
         "lomb:biodare": ("Lomb-Scargle amplitude, BioDare2 rule", "True average-peak amplitude", "Estimated amplitude", True),
         "note": ("", "", "", False),
         "baseline:workbench_default": ("Baseline, default (AR 30)", "True value", "Detrended value", False),
-        "baseline:workbench_preset": ("Baseline, BioDare2-compatible (AR 15)", "True value", "Detrended value", False),
+        "baseline:workbench_preset": ("Baseline, BioDare2-compatible (forward AR 12)", "True value", "Detrended value", False),
         "baseline:biodare2": ("Baseline, BioDare2 itself", "True value", "Detrended value", False),
         "amp_baseline:workbench_default": ("Amp&baseline, default (AR 30)", "True value", "Detrended value", False),
-        "amp_baseline:workbench_preset": ("Amp&baseline, BioDare2-compatible (AR 15)", "True value", "Detrended value", False),
+        "amp_baseline:workbench_preset": ("Amp&baseline, BioDare2-compatible (forward AR 12)", "True value", "Detrended value", False),
         "amp_baseline:biodare2": ("Amp&baseline, BioDare2 itself", "True value", "Detrended value", False),
     },
     "libraries": {
@@ -1255,7 +1255,7 @@ CAPTIONS = {
 def draw(slug: str, t: pd.DataFrame):
     plt = _style()
     rows, cols = GRID[slug]
-    fig, axes = plt.subplots(rows, cols, figsize=(5.4 * cols, {"detrend_vs_biodare2": 5.5, "libraries": 6.8}.get(slug, 6.1) * rows + 1.0))
+    fig, axes = plt.subplots(rows, cols, figsize=(5.4 * cols, {"detrend_vs_biodare2": 6.6, "libraries": 6.8}.get(slug, 6.1) * rows + 1.0))
     axes = np.atleast_1d(axes).ravel()
     for ax, (key, (title, xl, yl, log)) in zip(axes, PANELS[slug].items()):
         d = t[t.panel == key]
